@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
 import * as logic from "../mods/forge-window/window.js";
-import { parseRemote, providerForHost } from "../shared/lib.js";
+import { parseRemote, providerForHost, runScript } from "../shared/lib.js";
 
 // Run the real launcher and project-picker handlers, replacing only Herdr's APIs.
 const source = readFileSync(new URL("../mods/forge-window/main.js", import.meta.url), "utf8")
@@ -14,7 +14,7 @@ const B = { provider: "github", host: "github.com", repo: "acme/b", on: "remote"
 function harness(saved, noRepo = false, spaces = [{ id: "a", folder: A.folder, machine: null }]) {
   const state = new Map([["layout", "main"], ["forge-window.state", saved ?? {}]]);
   const files = new Map(), tasks = [], calls = [], notices = [], controls = { failWrites: false };
-  const platform = { ...logic, parseRemote, providerForHost, View: class {},
+  const platform = { ...logic, parseRemote, providerForHost, runScript, View: class {},
     shared: (k) => state.get(k), setShared: (k, v) => state.set(k, v),
     props: () => ({ overlay: "launcher" }), appHome: () => "/app",
     focused: () => ({ space: "a", tab: "ta", cwd: A.folder }),

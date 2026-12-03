@@ -1,10 +1,9 @@
 // Shared helpers for the forge-* mods. Herdr mods can only import from their own folder,
 // so every mod carries an identical copy: edit shared/lib.js and run `npm run sync`.
 // Nothing here imports from Herdr (callers pass in what's needed), so the tests run
-// under plain Node. The two imports are Herdr's Node-compatible builtins (gpui-shell 0.7.1).
+// under plain Node. The one import is Herdr's Node-compatible builtin (gpui-shell 0.7.1).
 
 import { deflateSync } from "zlib";
-import { Buffer } from "buffer";
 
 // ---- forges ----
 
@@ -64,8 +63,8 @@ export function parseRemote(url) {
 
 // ---- running forge.py ----
 
-// POSIX machines only (macOS, Linux): the script goes over as one argument, packed (packScript).
-const PYTHONS = ["python3", "/usr/bin/python3", "/opt/homebrew/bin/python3", "/usr/local/bin/python3"];
+// macOS, Linux and Windows: the script goes over as one argument, packed (packScript).
+const PYTHONS = ["python3", "python", "/usr/bin/python3", "/opt/homebrew/bin/python3", "/usr/local/bin/python3"];
 // The same folder forge.py uses: $HERDR_FORGE_HOME, else $XDG_DATA_HOME/herdr-forge.
 const DIR = `d=os.environ.get("HERDR_FORGE_HOME") or os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"),"herdr-forge")`;
 
@@ -97,7 +96,13 @@ rel=lambda s:tuple(int(x) for x in re.findall(r"\\d+",s.split("+")[0]))
 def put(n):
     f=os.path.join(d,n); tmp="%s.%d"%(f,os.getpid())
     with open(tmp,"wb") as o: o.write(t)
-    os.replace(tmp,f)
+    try:
+        os.replace(tmp,f)
+    except PermissionError:
+        # Windows: another mod installing this same version has the file open.
+        try: os.remove(tmp)
+        except OSError: pass
+        if not os.path.exists(f): raise
 put("forge-%s.py"%v)
 try:
     with open(os.path.join(d,"forge.py"),"rb") as o: old=re.search(rb'^VERSION = "([^"]+)"',o.read(),re.M).group(1).decode()
@@ -109,10 +114,35 @@ for f in glob.glob(os.path.join(d,"forge-*.py")):
     except OSError: pass
 print('{"ok": true}')`;
 
+// INSTALL reading the pack from a file instead ($2: its path): Windows caps the command
+// line well below a pack of forge.py, so a long pack is written to a file first (CHUNK).
+const INSTALL_FILE = INSTALL.replace("base64.b64decode(sys.argv[2])", "base64.b64decode(open(sys.argv[2],'rb').read())");
+
+// Appends one piece of the pack to that file, as bytes ($1: path, $2: mode, $3: text).
+const CHUNK = `import sys
+open(sys.argv[1],sys.argv[2]).write(sys.argv[3].encode("ascii"))`;
+// One python argument's worth: Windows' cmd line caps at 8,191 characters, and the
+// python call and its script take some of it.
+const CHUNK_SIZE = 3000;
+
 // What goes over to INSTALL: base64(zlib(text)). Linux caps one argument at 131,072 bytes;
 // packed, forge.py is a third of that (test/lib.test.js guards it).
+// Base64 of bytes, by hand: Herdr's Buffer builtin gives "" for the bytes zlib returns
+// (Herdr's engine, not Node's), and this is the one encoding the pack needs.
+const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+export function base64(bytes) {
+  let out = "";
+  for (let i = 0; i < bytes.length; i += 3) {
+    const a = bytes[i], b = i + 1 < bytes.length ? bytes[i + 1] : 0, c = i + 2 < bytes.length ? bytes[i + 2] : 0;
+    out += B64[a >> 2] + B64[((a & 3) << 4) | (b >> 4)]
+      + (i + 1 < bytes.length ? B64[((b & 15) << 2) | (c >> 6)] : "=")
+      + (i + 2 < bytes.length ? B64[c & 63] : "=");
+  }
+  return out;
+}
+
 export function packScript(text) {
-  return Buffer.from(deflateSync(text)).toString("base64");
+  return base64(deflateSync(text));
 }
 
 export function versionOf(text) {
@@ -131,13 +161,26 @@ function parseOut(r, what) {
 // An answer with `error` is returned, not thrown: callers keep stale data and show why.
 export function forgeClient(h, scriptPath) {
   let text = null, ver = null, packed = null; // packed only when an install needs it
+  // The pack goes beside the mods folder, not inside it: Herdr reloads a mod whose folder
+  // changes, which would cut an install short and start it again.
+  const modsAt = scriptPath.lastIndexOf("/mods/");
+  const packPath = `${modsAt > 0 ? scriptPath.slice(0, modsAt) : scriptPath}.forge-${Math.random().toString(36).slice(2)}.packed`;
   const bins = new Map(); // machine -> the python that started there
   async function py(args, on) {
     const known = bins.get(on);
     let last;
     for (const bin of known ? [known] : PYTHONS) {
-      try { const r = await h.exec(bin, args, { on }); bins.set(on, bin); return r; }
-      catch (e) { last = e; }
+      let r;
+      try { r = await h.exec(bin, args, { on }); }
+      catch (e) { last = e; continue; }
+      // Windows answers 9009 (and a shell 127) for a command it doesn't have, without
+      // failing the spawn: that's a launcher to skip, not an answer.
+      if ((r.code === 9009 || r.code === 127) && !String(r.stdout ?? "").trim()) {
+        last = new Error(`${bin} isn't installed`);
+        continue;
+      }
+      bins.set(on, bin);
+      return r;
     }
     throw last ?? new Error("python3 not found");
   }
@@ -151,7 +194,23 @@ export function forgeClient(h, scriptPath) {
       const out = parseOut(await py(["-I", "-c", boot(ver), ...args.map(String)], on), "python3");
       if (!out?.install) return out;
       packed ??= packScript(text);
-      const done = parseOut(await py(["-I", "-c", INSTALL, ver, packed], on), "python3");
+      // Windows caps the whole command line (both args and program) well below the pack of
+      // forge.py, so a long one goes to a file beside the script, written in python pieces.
+      let done;
+      if (packed.length > 20000) {
+        const file = packPath;
+        try {
+          for (let i = 0; i < packed.length; i += CHUNK_SIZE) {
+            await py(["-I", "-c", CHUNK, file, i ? "ab" : "wb", packed.slice(i, i + CHUNK_SIZE)], on);
+          }
+          done = parseOut(await py(["-I", "-c", INSTALL_FILE, ver, file], on), "python3");
+        } finally {
+         	try { await py(["-I", "-c", `import os,sys
+os.remove(sys.argv[1])`, file], on); } catch {}
+        }
+      } else {
+        done = parseOut(await py(["-I", "-c", INSTALL, ver, packed], on), "python3");
+      }
       if (!done?.ok) throw new Error(done?.error ?? "couldn't install forge.py");
     }
     throw new Error("couldn't install forge.py");
@@ -285,7 +344,50 @@ export function tzArg(now = Date.now(), days = 30) {
 
 export function openUrl(exec, url) {
   if (!/^https?:\/\//.test(url ?? "")) return;
-  exec("xdg-open", [url]).catch(() => exec("open", [url]).catch(() => {}));
+  // Windows has neither xdg-open nor open: pwsh opens the default browser there.
+  const viaPs = () => exec("pwsh", ["-NoProfile", "-NonInteractive", "-Command",
+    "Start-Process -FilePath '" + String(url).replace(/'/g, "''") + "'"]).catch(() => {});
+  exec("xdg-open", [url]).catch(() => exec("open", [url]).catch(viaPs));
+}
+
+// ---- running a shell snippet on a machine ----
+//
+// The snippets below (RESOLVE, GIT_LOOK, WORKTREE, CLEAN_WORKTREE, a deploy check) are
+// written for sh, and each has a PowerShell twin for Windows. `win` says the machine the
+// snippet runs on is Windows: the views know for this computer (window().platform). A
+// machine's OS isn't in Herdr's model for other machines, so sh is tried there and only a
+// machine without it (Windows without Git Bash) falls back to PowerShell.
+export async function runScript(h, s, { on = null, cwd, args = [], win = false } = {}) {
+  const a = args.map(String);
+  if (win) return psRun(h, s.ps, { on, cwd, args: a });
+  try {
+    const r = await h.exec("sh", ["-c", s.sh, "sh", ...a], { cwd, on });
+    // Windows answers 9009 for a command it doesn't have, without failing the spawn.
+    if (on != null && r.code === 9009 && !String(r.stdout ?? "").trim()) return psRun(h, s.ps, { on, cwd, args: a });
+    return r;
+  } catch (e) {
+    if (on == null) throw e; // this computer's OS was known: no sh here is a real failure
+    // Another machine's OS isn't in Herdr's model: only a missing sh (Windows without
+    // Git Bash) falls back; a snippet's own failure is the snippet's.
+    if (!/not found|no such file|ENOENT|cannot find/i.test(String(e?.message ?? e))) throw e;
+    return psRun(h, s.ps, { on, cwd, args: a });
+  }
+}
+
+// PowerShell prints CRLF and starts in its own encoding: translate both for the parsers.
+// Herdr runs a mod's `exec` with an empty environment on Windows (the system's variables
+// only), so the user's PATH and PATHEXT — git's, necessarily — come from the registry.
+const PS_BOOT = "try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch {}; " +
+  "try { $env:PATHEXT = [Environment]::GetEnvironmentVariable('PATHEXT', 'Machine') } catch {}; " +
+  "if (-not $env:PATHEXT) { $env:PATHEXT = '.COM;.EXE;.BAT;.CMD' }; " +
+  "try { $m = [Environment]::GetEnvironmentVariable('Path', 'Machine'); $u = [Environment]::GetEnvironmentVariable('Path', 'User'); " +
+  "$env:PATH = (@($m, $u, $env:PATH) | Where-Object { $_ }) -join ';' } catch {}; ";
+async function psRun(h, script, { on, cwd, args }) {
+  const quoted = args.map((a) => "'" + a.replace(/'/g, "''") + "'");
+  const cmd = (quoted.length ? "$args = @(" + quoted.join(", ") + "); " : "") + script;
+  const r = await h.exec("pwsh", ["-NoProfile", "-NonInteractive", "-Command", PS_BOOT + cmd], { cwd, on });
+  const lf = (s) => String(s ?? "").replace(/\r\n/g, "\n");
+  return { ...r, stdout: lf(r.stdout), stderr: lf(r.stderr) };
 }
 
 // ---- layout ----
@@ -429,6 +531,28 @@ if [ -z "$wt" ]; then
 fi
 printf %s "$wt"`;
 
+// The same, for Windows (runScript).
+export const WORKTREE_PS = `$b = $args[0]
+$lines = @(git worktree list --porcelain 2>$null)
+$cur = $null; $wt = $null
+foreach ($l in $lines) {
+  if ($l -like 'worktree *') { $cur = $l.Substring(9) }
+  elseif ($l -eq ('branch refs/heads/' + $b)) { $wt = $cur; break }
+}
+if (-not $wt) {
+  git fetch -q origin $b
+  if ($LASTEXITCODE -ne 0) { exit 1 }
+  $main = ($lines | Where-Object { $_ -like 'worktree *' } | Select-Object -First 1)
+  if (-not $main) { exit 1 }
+  $main = $main.Substring(9).TrimEnd('/')
+  $main = $main -replace '(\\.bare|\\.git)$',''
+  $main = $main.TrimEnd('/')
+  $wt = Join-Path $env:USERPROFILE ('.herdr\\worktrees\\' + (Split-Path -Leaf $main) + '\\' + ($b -replace '/','-'))
+  $out = git worktree add -q $wt $b 2>&1
+  if ($LASTEXITCODE -ne 0) { $out; exit 1 }
+}
+Write-Output $wt`;
+
 export function fill(v, ctx) {
   if (typeof v === "string") {
     return v.replace(/\{([\w.]+)\}/g, (m, path) => {
@@ -535,7 +659,7 @@ export async function runAction(a, ctx, env, h) {
       // the same name would be someone else's code, or not there at all.
       if (ctx.fork) throw new Error("This request comes from a fork: check out fork MRs by hand.");
       if (!ctx.source || ctx.source.startsWith("-")) throw new Error("No branch to check out.");
-      const r = await h.exec("sh", ["-c", WORKTREE, "sh", ctx.source], { cwd: folder, on });
+      const r = await runScript(h, { sh: WORKTREE, ps: WORKTREE_PS }, { cwd: folder, on, args: [ctx.source], win: on == null && Boolean(h.win?.()) });
       if (r.code !== 0 || !r.stdout.trim()) throw new Error(r.stderr.trim() || `Couldn't check out ${ctx.source}`);
       folder = r.stdout.trim();
     }

@@ -203,7 +203,7 @@ export default class Issues extends View {
     return this.forge([cmd, provider, host, repo, ...args], { on });
   }
 
-  helpers() { return { exec, run, spaces, knownAgents, openOverlay }; }
+  helpers() { return { exec, run, spaces, knownAgents, openOverlay, win: () => window()?.platform === "windows" }; }
 
   nocliText(out) {
     const { terms, on } = this.project();

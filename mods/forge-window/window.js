@@ -153,6 +153,15 @@ gd=$(cd "$(git rev-parse --git-dir)" && pwd -P)
 cd=$(cd "$(git rev-parse --git-common-dir)" && pwd -P)
 if [ "$gd" = "$cd" ]; then printf 'linked\\t0\\n'; else printf 'linked\\t1\\n'; fi`;
 
+// The same, for Windows (runScript): Resolve-Path compares the two git dirs.
+export const RESOLVE_PS = `$top = git rev-parse --show-toplevel 2>$null
+if (-not $top) { exit 0 }
+"top\t$top"
+"url\t$(git remote get-url origin 2>$null)"
+$gd = (Resolve-Path -LiteralPath (git rev-parse --git-dir)).ProviderPath
+$cd = (Resolve-Path -LiteralPath (git rev-parse --git-common-dir)).ProviderPath
+if ($gd -eq $cd) { "linked\t0" } else { "linked\t1" }`;
+
 // RESOLVE's output as fields ({} for no output).
 export const parseFields = (stdout) => Object.fromEntries(String(stdout ?? "").split("\n").filter(Boolean).map((l) => l.split("\t")));
 

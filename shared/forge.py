@@ -29,10 +29,30 @@ os.umask(0o077)
 
 HOME = os.environ.get("HERDR_FORGE_HOME") or os.path.join(
     os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"), "herdr-forge")
+
+def _windows_path():
+    # Herdr runs a mod's exec with an empty environment on Windows (the system's variables
+    # only): the registry has the user's PATH, where git, gh and glab usually live.
+    if os.name != "nt":
+        return ""
+    try:
+        import winreg
+    except ImportError:
+        return ""
+    def read(root, key):
+        try:
+            with winreg.OpenKey(root, key) as k:
+                return winreg.QueryValueEx(k, "Path")[0]
+        except OSError:
+            return ""
+    return os.pathsep.join(p for p in (
+        read(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+        read(winreg.HKEY_CURRENT_USER, "Environment")) if p)
+
 PATH = os.pathsep.join(d for d in [
     os.environ.get("HERDR_FORGE_BIN"),  # tests put a fake glab here
     "/opt/homebrew/bin", "/usr/local/bin", "/home/linuxbrew/.linuxbrew/bin",
-    os.path.expanduser("~/.local/bin"), *os.environ.get("PATH", "").split(os.pathsep),
+    os.path.expanduser("~/.local/bin"), _windows_path(), *os.environ.get("PATH", "").split(os.pathsep),
 ] if d)  # an empty entry would mean the current folder
 ENV = {**os.environ, "PATH": PATH, "NO_COLOR": "1", "GIT_TERMINAL_PROMPT": "0"}
 
@@ -295,7 +315,7 @@ class Cli:
         (gh exits 1 when any part of a query failed, e.g. one inaccessible cross-reference)."""
         self.p.check_backoff()
         try:
-            r = subprocess.run([self.cli, *argv], capture_output=True, text=True, env=ENV, timeout=CLI_TIMEOUT,
+            r = subprocess.run([self.cli, *argv], capture_output=True, encoding="utf-8", errors="replace", env=ENV, timeout=CLI_TIMEOUT,
                                input=stdin, stdin=None if stdin is not None else subprocess.DEVNULL)
         except FileNotFoundError:
             raise NoCli(f"{self.cli} isn't installed on this machine")
@@ -2477,7 +2497,7 @@ def end_of_options():
     """["--end-of-options"] where git has it (2.24 and later), else []. Refs are checked
     either way; this is a second lock on the same door."""
     try:
-        out = subprocess.run(["git", "version"], env=ENV, capture_output=True, text=True, timeout=5).stdout
+        out = subprocess.run(["git", "version"], env=ENV, capture_output=True, encoding="utf-8", errors="replace", timeout=5).stdout
     except (OSError, subprocess.SubprocessError):
         return []
     m = re.search(r"(\d+)\.(\d+)", out)
@@ -2508,7 +2528,7 @@ def commits(top, ref, rng, now_ms, tz, force, quick=False):
                            capture_output=True, timeout=CLI_TIMEOUT)
         if log:
             r = subprocess.run(["git", "log", "--since=85 days ago", "--no-merges", "--format=%ct", *eoo, ref or "HEAD"],
-                               cwd=top, env=ENV, capture_output=True, text=True, timeout=CLI_TIMEOUT)
+                               cwd=top, env=ENV, capture_output=True, encoding="utf-8", errors="replace", timeout=CLI_TIMEOUT)
             if r.returncode == 0:
                 times = [int(x) * 1000 for x in r.stdout.split()]
                 at = now

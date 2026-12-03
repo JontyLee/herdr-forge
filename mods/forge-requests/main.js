@@ -1,7 +1,7 @@
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import {
-  exec, readTextFile, appHome, props, theme, shared, agents, terminals, panes, run, spaces, knownAgents, openOverlay, notify,
+  exec, readTextFile, appHome, props, theme, shared, agents, terminals, panes, run, spaces, knownAgents, openOverlay, notify, window,
 } from "herdr";
 import { CI, forgeClient, projectOf, actionList, matches, runAction, describe, actionLabel, fill, ago, agoAt, openUrl } from "./lib.js";
 import { Chrome, button, chip, note, pill, staleError } from "./ui.js";
@@ -33,7 +33,8 @@ const message = (e) => String(e?.message ?? e);
 
 const ORDER_EVERY = 300;             // seconds: how far behind and changed files, per open request
 // Herdr's functions the shared agent and cleanup flows use (agents.js, cleanup.js).
-const H = { exec, agents, panes, terminals };
+// win: this computer is Windows, so their scripts run in PowerShell (lib.js runScript).
+const H = { exec, agents, panes, terminals, win: () => window()?.platform === "windows" };
 
 export default class ForgeRequests extends View {
   init(_props, cx) {
@@ -132,7 +133,7 @@ export default class ForgeRequests extends View {
     const project = projectOf(p);
     const folder = checkoutOf(p.folder, spaces(), project.on, project.repo);
     cx.spawn(async (cx) => {
-      await runChecks(due, { project, deploy: p.deploy, folder, cs: this.checks }, { exec, forge: this.forge, notify }, () => cx.notify());
+      await runChecks(due, { project, deploy: p.deploy, folder, cs: this.checks }, { exec, forge: this.forge, notify, win: () => window()?.platform === "windows" }, () => cx.notify());
     });
   }
 
@@ -165,7 +166,7 @@ export default class ForgeRequests extends View {
     cx.notify();
     cx.spawn(async (cx) => {
       const { said, failed } = await runCleanup(m, plan, { look: this.look, worktrees: this.worktrees },
-        { exec, run, sleep: (ms) => cx.sleep(ms) });
+        { exec, run, sleep: (ms) => cx.sleep(ms), win: () => window()?.platform === "windows" });
       const text = [...said, ...failed].join("; ") || "Done";
       this.notice = { iid: m.iid, text: text[0].toUpperCase() + text.slice(1), error: failed.length > 0 };
       this.toast(m, failed.length ? "Clean up incomplete" : "Cleaned up", this.notice);

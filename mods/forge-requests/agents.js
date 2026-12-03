@@ -4,7 +4,7 @@
 // docs/contract.md "Sharing code with other packages"). No Herdr imports, so the tests run
 // it under plain Node: Herdr's functions come in as `h`.
 
-import { parseRemote } from "./lib.js";
+import { parseRemote, runScript } from "./lib.js";
 
 // What other packages call (docs/contract.md "Sharing code with other packages", provisional):
 // a change to one of these is named in the PR that makes it. Everything else exported here
@@ -74,6 +74,14 @@ export function agentPlaces(agentList, paneList, terminalList) {
 export const GIT_LOOK = `t=$(git rev-parse --show-toplevel 2>/dev/null)
 printf '%s\\n%s\\n%s\\n%s\\n%s\\n' "$(git branch --show-current 2>/dev/null)" "$(git remote get-url origin 2>/dev/null)" \\
   "$(git rev-parse HEAD 2>/dev/null)" "$t" "$([ -n "$t" ] && [ -f "$t/.git" ] && echo 1)"`;
+
+// The same, for Windows (runScript): five lines, in GIT_LOOK's order.
+export const GIT_LOOK_PS = `$top = git rev-parse --show-toplevel 2>$null
+$br = git branch --show-current 2>$null
+$url = git remote get-url origin 2>$null
+$head = git rev-parse HEAD 2>$null
+foreach ($v in @($br, $url, $head, $top)) { if ($v) { "$v" } else { "" } }
+if ($top -and (Test-Path -LiteralPath (Join-Path $top '.git') -PathType Leaf)) { "1" } else { "" }`;
 
 // What GIT_LOOK printed -> { branch, remote, head, top, linked }.
 export function parseGitLook(stdout) {
@@ -172,7 +180,7 @@ export async function lookAt(due, look, h) {
   try {
     for (const pl of due) {
       try {
-        const r = await h.exec("sh", ["-c", GIT_LOOK], { cwd: pl.cwd, on: pl.machine });
+        const r = await runScript(h, { sh: GIT_LOOK, ps: GIT_LOOK_PS }, { cwd: pl.cwd, on: pl.machine, win: (pl.machine ?? null) == null && Boolean(h.win?.()) });
         look.git.set(pl.key, { ...parseGitLook(r.stdout), at: Date.now() });
       } catch {
         // Machine away or folder gone: keep what we had, look again later.

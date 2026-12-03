@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  actionList, checkoutOf, collapseMode, expandedSize, findBlocks, isCollapsed, ago, clock, fill, forgeClient, isShown, issueItem, matches, packScript, parseRemote, projectOf, providerForHost, requestItem, runAction, span, versionOf, WORKTREE,
+  actionList, checkoutOf, collapseMode, expandedSize, findBlocks, isCollapsed, ago, clock, fill, forgeClient, isShown, issueItem, matches, packScript, parseRemote, projectOf, providerForHost, requestItem, runAction, runScript, span, versionOf, WORKTREE,
 } from "../shared/lib.js";
 import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -246,12 +246,12 @@ test("forgeClient's boot and install code runs under real python", async () => {
   // An ASCII-only locale with UTF-8 mode off: a text read or write of forge.py (it has a
   // non-ASCII line) would fail here, so this proves boot and INSTALL handle it as bytes.
   const exec = (bin, args) => new Promise((resolve, reject) => execFile(bin, ["-X", "utf8=0", ...args],
-    { env: { HOME: home, PATH: process.env.PATH, LC_ALL: "C" } },
+    { env: { HOME: home, USERPROFILE: home, PATH: process.env.PATH, LC_ALL: "C" } },
     (err, stdout, stderr) => (err && err.code === "ENOENT" ? reject(err) : resolve({ code: err?.code ?? 0, stdout, stderr }))));
   const dir = `${home}/.local/share/herdr-forge`;
 
   // Every mod installs at once on first start: none may fail.
-  const clients = Array.from({ length: 8 }, () => forgeClient({ exec, readTextFile: async () => as("0.2.0+aa") }, "/x"));
+  const clients = Array.from({ length: 8 }, () => forgeClient({ exec, readTextFile: async () => as("0.2.0+aa") }, `${home}/forge.py`));
   const answers = await Promise.all(clients.map((f) => f(["version"])));
   assert.ok(answers.every((a) => a.version === "0.2.0+aa"), JSON.stringify(answers));
   assert.ok(existsSync(`${dir}/forge-0.2.0+aa.py`));
@@ -263,7 +263,7 @@ test("forgeClient's boot and install code runs under real python", async () => {
   assert.equal(statSync(`${dir}/forge.py`).mode & 0o077, 0);
 
   // An older mod installing later doesn't take the stable path back.
-  const old = forgeClient({ exec, readTextFile: async () => as("0.1.0+bb") }, "/x");
+  const old = forgeClient({ exec, readTextFile: async () => as("0.1.0+bb") }, `${home}/forge.py`);
   assert.equal((await old(["version"])).version, "0.1.0+bb");
   assert.match(readFileSync(`${dir}/forge.py`, "utf8"), /VERSION = "0.2.0\+aa"/);
   assert.match((await old(["nope", "gitlab", "gitlab.com", "a/b"])).error, /unknown command/);
@@ -384,4 +384,38 @@ test("collapseMode: a strip when it fits, else hidden behind its toggle bar, els
   assert.equal(collapseMode(block("forge-ci"), tree), null, "nothing would bring it back");
   assert.equal(collapseMode({ id: "x", parent: "floating" }, tree), null);
   assert.equal(collapseMode(null, tree), null);
+});
+
+test("runScript: sh here, PowerShell on Windows, with CRLF and the arguments", async () => {
+  const calls = [];
+  const h = { exec: async (bin, args, opts) => {
+    calls.push({ bin, args, on: opts?.on, cwd: opts?.cwd });
+    return { code: 0, stdout: bin === "powershell.exe" ? "a\r\nb\r\n" : "a\nb\n", stderr: "" };
+  } };
+  const s = { sh: "sh-script", ps: "ps-script" };
+  const posix = await runScript(h, s, { cwd: "/w", args: ["feat/x"] });
+  assert.deepEqual(calls.at(-1), { bin: "sh", args: ["-c", "sh-script", "sh", "feat/x"], on: null, cwd: "/w" });
+  const win = await runScript(h, s, { cwd: "/w", args: ["feat/x"], win: true });
+  assert.equal(calls.at(-1).bin, "pwsh");
+  assert.match(calls.at(-1).args.at(-1), /\$args = @\('feat\/x'\); ps-script$/);
+  assert.equal(posix.stdout, "a\nb\n");
+  assert.equal(win.stdout, "a\nb\n", "CRLF from PowerShell comes back as LF");
+});
+
+test("runScript: another machine without sh falls back to PowerShell, a snippet's own failure doesn't", async () => {
+  const calls = [];
+  let missing = true;
+  const h = { exec: async (bin, args, opts) => {
+    calls.push({ bin, on: opts?.on });
+    if (bin === "sh") throw new Error(missing ? "spawn sh ENOENT" : "away");
+    return { code: 0, stdout: "x\r\n", stderr: "" };
+  } };
+  const s = { sh: "sh-script", ps: "ps-script" };
+  const r = await runScript(h, s, { on: "m" });
+  assert.equal(r.stdout, "x\n");
+  assert.deepEqual(calls.map((c) => c.bin), ["sh", "pwsh"]);
+  calls.length = 0;
+  missing = false;
+  await assert.rejects(() => runScript(h, s, { on: "m" }), /away/);
+  assert.deepEqual(calls.map((c) => c.bin), ["sh"], "a failing snippet is not retried in another shell");
 });

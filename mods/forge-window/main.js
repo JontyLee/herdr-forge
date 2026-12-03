@@ -1,10 +1,10 @@
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex, Popover } from "gpui-base";
 import {
-  exec, readTextFile, writeTextFile, appHome, props, theme, focused, spaces, panes, shared, setShared, run, closeOverlay, notify,
+  exec, readTextFile, writeTextFile, appHome, props, theme, focused, spaces, panes, shared, setShared, run, closeOverlay, notify, window,
 } from "herdr";
-import { parseRemote, providerForHost } from "./lib.js";
-import { PANELS, RESOLVE, parseConfig, parseFields, forgeLayout, keptBlocks, otherProjects, projectFrom, withConfig, withTimeout,
+import { parseRemote, providerForHost, runScript } from "./lib.js";
+import { PANELS, RESOLVE, RESOLVE_PS, parseConfig, parseFields, forgeLayout, keptBlocks, otherProjects, projectFrom, withConfig, withTimeout,
   rememberedProject, panelSelectionKey, selectedPanels, togglePanel, panelLabel } from "./window.js";
 import { button, pill } from "./ui.js";
 
@@ -59,7 +59,8 @@ function spaceFolder(sp) {
 
 // RESOLVE's fields for a folder ({} outside a repo), and the project they make (projectFrom).
 async function resolveFields(where) {
-  const r = await exec("sh", ["-c", RESOLVE], { cwd: where.cwd, on: where.on });
+  const r = await runScript({ exec }, { sh: RESOLVE, ps: RESOLVE_PS },
+    { cwd: where.cwd, on: where.on, win: (where.on ?? null) == null && typeof window === "function" && window()?.platform === "windows" });
   return parseFields(r.stdout);
 }
 const projectOfFields = (f, on, config) => projectFrom(f, parseRemote(f.url ?? ""), on, providerForHost, config?.forges);

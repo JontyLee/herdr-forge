@@ -1,7 +1,7 @@
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { exec, readTextFile, appHome, focused, spaces, panes, props, theme, window } from "herdr";
-import { forgeClient, parseRemote, providerForHost, TERMS, num, tzArg, zoneLabel } from "./lib.js";
+import { forgeClient, parseRemote, providerForHost, TERMS, num, tzArg, zoneLabel, runScript } from "./lib.js";
 import { Chrome, note } from "./ui.js";
 import { prepare, bucketLabel, rangeStart } from "./view.js";
 
@@ -31,6 +31,13 @@ const RESOLVE = `top=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
 printf 'top\\t%s\\n' "$top"
 printf 'url\\t%s\\n' "$(git remote get-url origin 2>/dev/null)"
 printf 'ref\\t%s\\n' "$(git symbolic-ref -q --short refs/remotes/origin/HEAD 2>/dev/null)"`;
+
+// The same, for Windows (runScript).
+const RESOLVE_PS = `$top = git rev-parse --show-toplevel 2>$null
+if (-not $top) { exit 0 }
+"top\t$top"
+"url\t$(git remote get-url origin 2>$null)"
+"ref\t$(git symbolic-ref -q --short refs/remotes/origin/HEAD 2>$null)"`;
 
 const msg = (e) => String(e?.message ?? e);
 const store = (k, v) => { try { localStorage.setItem(k, v); } catch {} };
@@ -107,7 +114,8 @@ export default class Velocity extends View {
     this.resolving = rk;
     cx.spawn(async (cx) => {
       try {
-        const r = await exec("sh", ["-c", RESOLVE], { cwd: tg.cwd, on: tg.on });
+        const r = await runScript({ exec }, { sh: RESOLVE, ps: RESOLVE_PS },
+          { cwd: tg.cwd, on: tg.on, win: (tg.on ?? null) == null && typeof window === "function" && window()?.platform === "windows" });
         const f = Object.fromEntries(r.stdout.split("\n").filter(Boolean).map((l) => l.split("\t")));
         if (!f.top) { this.resolved[rk] = { none: true, at: Date.now() }; return; }
         const remote = parseRemote(f.url ?? "");
