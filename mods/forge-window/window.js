@@ -142,28 +142,10 @@ export function projectFrom(fields, remote, on, providerForHost, forges) {
 // Whether a value is a project Forge can open (projectFrom's, not its { none } or null).
 export const usableProject = (p) => Boolean(p && typeof p === "object" && !p.none && p.provider && p.host && p.repo);
 
-// What `git` says about a folder, one `name\tvalue` line each: top (the checkout's top
-// folder), url (origin's URL) and linked (1 in a linked worktree, 0 in the main checkout:
-// a linked worktree's git dir differs from the repo's common dir). Nothing outside a repo.
-// main.js runs it with `sh -c` in a folder, on its space's machine.
-export const RESOLVE = `top=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
-printf 'top\\t%s\\n' "$top"
-printf 'url\\t%s\\n' "$(git remote get-url origin 2>/dev/null)"
-gd=$(cd "$(git rev-parse --git-dir)" && pwd -P)
-cd=$(cd "$(git rev-parse --git-common-dir)" && pwd -P)
-if [ "$gd" = "$cd" ]; then printf 'linked\\t0\\n'; else printf 'linked\\t1\\n'; fi`;
-
-// The same, for Windows (runScript): Resolve-Path compares the two git dirs.
-export const RESOLVE_PS = `$top = git rev-parse --show-toplevel 2>$null
-if (-not $top) { exit 0 }
-"top\t$top"
-"url\t$(git remote get-url origin 2>$null)"
-$gd = (Resolve-Path -LiteralPath (git rev-parse --git-dir)).ProviderPath
-$cd = (Resolve-Path -LiteralPath (git rev-parse --git-common-dir)).ProviderPath
-if ($gd -eq $cd) { "linked\t0" } else { "linked\t1" }`;
-
-// RESOLVE's output as fields ({} for no output).
-export const parseFields = (stdout) => Object.fromEntries(String(stdout ?? "").split("\n").filter(Boolean).map((l) => l.split("\t")));
+// What `git` says about a folder: RESOLVE, RESOLVE_PS and parseFields live in lib.js now,
+// so a panel that follows the focused terminal (forge-requests) can use them too. They're
+// re-exported here for this mod's tests and imports.
+export { RESOLVE, RESOLVE_PS, parseFields } from "./lib.js";
 
 // A promise that rejects after `ms` unless `promise` settled first. sleep(ms) is the
 // caller's timer (herdr-app has no setTimeout: main.js passes cx.sleep).

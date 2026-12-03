@@ -61,6 +61,30 @@ export function parseRemote(url) {
   return m ? { host: m[1], path: m[2] } : null;
 }
 
+// What `git` says about a folder, one `name\tvalue` line each: top (the checkout's top
+// folder), url (origin's URL) and linked (1 in a linked worktree, 0 in the main checkout:
+// a linked worktree's git dir differs from the repo's common dir). Nothing outside a repo.
+// A panel without props.repo runs it for the focused terminal's folder, every time the
+// focus moves to another one (forge-requests).
+export const RESOLVE = `top=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
+printf 'top\\t%s\\n' "$top"
+printf 'url\\t%s\\n' "$(git remote get-url origin 2>/dev/null)"
+gd=$(cd "$(git rev-parse --git-dir)" && pwd -P)
+cd=$(cd "$(git rev-parse --git-common-dir)" && pwd -P)
+if [ "$gd" = "$cd" ]; then printf 'linked\\t0\\n'; else printf 'linked\\t1\\n'; fi`;
+
+// The same, for Windows (runScript): Resolve-Path compares the two git dirs.
+export const RESOLVE_PS = `$top = git rev-parse --show-toplevel 2>$null
+if (-not $top) { exit 0 }
+"top\t$top"
+"url\t$(git remote get-url origin 2>$null)"
+$gd = (Resolve-Path -LiteralPath (git rev-parse --git-dir)).ProviderPath
+$cd = (Resolve-Path -LiteralPath (git rev-parse --git-common-dir)).ProviderPath
+if ($gd -eq $cd) { "linked\t0" } else { "linked\t1" }`;
+
+// RESOLVE's output as fields ({} for no output).
+export const parseFields = (stdout) => Object.fromEntries(String(stdout ?? "").split("\n").filter(Boolean).map((l) => l.split("\t")));
+
 // ---- running forge.py ----
 
 // macOS, Linux and Windows: the script goes over as one argument, packed (packScript).

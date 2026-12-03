@@ -1,9 +1,10 @@
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import {
-  exec, readTextFile, appHome, props, theme, shared, agents, terminals, panes, run, spaces, knownAgents, openOverlay, notify, window,
+  exec, readTextFile, appHome, props, theme, shared, agents, terminals, panes, run, spaces, knownAgents, openOverlay, notify, window, focused,
 } from "herdr";
-import { CI, forgeClient, projectOf, actionList, matches, runAction, describe, actionLabel, fill, ago, agoAt, openUrl } from "./lib.js";
+import { CI, forgeClient, projectOf, actionList, matches, runAction, describe, actionLabel, fill, ago, agoAt, openUrl,
+  parseRemote, providerForHost, runScript, RESOLVE, RESOLVE_PS, parseFields } from "./lib.js";
 import { Chrome, button, chip, note, pill, staleError } from "./ui.js";
 import { liveAgents, ownersOf, withShared, askTarget, placesOf, lookState, claimLooks, lookAt } from "./agents.js";
 import {
@@ -36,11 +37,46 @@ const ORDER_EVERY = 300;             // seconds: how far behind and changed file
 // win: this computer is Windows, so their scripts run in PowerShell (lib.js runScript).
 const H = { exec, agents, panes, terminals, win: () => window()?.platform === "windows" };
 
+// The focused terminal's folder and machine: what a panel without props.repo follows
+// (the same pick as forge-window's launcher).
+function focusedPlace() {
+  const f = focused();
+  if (!f) return null;
+  const sp = spaces().find((s) => s.id === f.space);
+  const inTab = panes().filter((p) => p.tab === f.tab && p.cwd);
+  const cwd = f.cwd ?? inTab.find((p) => p.focused)?.cwd ?? inTab[0]?.cwd ?? sp?.folder;
+  return cwd ? { on: sp?.machine ?? null, cwd } : null;
+}
+
+// The project a folder belongs to (null outside a repo, or on a host no forge here serves).
+async function projectOfPlace(where, forges) {
+  const r = await runScript({ exec }, { sh: RESOLVE, ps: RESOLVE_PS },
+    { cwd: where.cwd, on: where.on, win: (where.on ?? null) == null && typeof window === "function" && window()?.platform === "windows" });
+  const f = parseFields(r.stdout);
+  const remote = f.top ? parseRemote(f.url ?? "") : null;
+  const provider = remote ? providerForHost(remote.host, forges) : null;
+  // projectOf fills in `terms` (the forge's own words), which every path here uses.
+  return remote && provider ? { ...projectOf({ provider, host: remote.host, repo: remote.path, on: where.on ?? null }), folder: f.top } : null;
+}
+
+const sameRepo = (a, b) => Boolean(a && b && a.provider === b.provider && a.host === b.host && a.repo === b.repo && (a.on ?? null) === (b.on ?? null));
+
+// The forges forge.json maps (self-hosted hosts), as the launcher reads them.
+async function readForges() {
+  try { return (JSON.parse(await readTextFile(`${appHome()}/forge.json`)) ?? {}).forges ?? {}; } catch { return {}; }
+}
+
 export default class ForgeRequests extends View {
   init(_props, cx) {
     this.forge = forgeClient({ exec, readTextFile }, `${appHome()}/mods/${MOD}/forge.py`);
-    this.chrome = new Chrome(MOD, { repo: props()?.repo }, { width: 440, height: 600 });
+    // props.repo pins the panel; without one it follows the focused terminal's repo.
+    this.pinned = Boolean((props() ?? {}).repo);
+    this.chrome = new Chrome(MOD, this.pinned ? { repo: props().repo } : {}, { width: 440, height: 600 });
     this.chrome.attach(cx);
+    this.follow = null;   // the focused project, when not pinned
+    this.place = null;    // { on, cwd } the focus was last resolved from
+    this.placeKey = null;
+    this.focusToken = 0;  // a resolve still running is dropped when the focus moves on
     this.requests = [];
     this.at = 0;            // when forge.py fetched them (epoch s)
     this.error = null;
@@ -64,12 +100,51 @@ export default class ForgeRequests extends View {
     // Only while on screen and not collapsed; showing it again asks at once if it's due.
     cx.timer.every(1000, (cx) => {
       if (!this.chrome.visible()) return;
+      this.followFocus(cx);
       if (Date.now() - this.asked >= POLL * 1000) this.refresh(cx, POLL, false);
       else if (Date.now() - this.drawn >= 30000) cx.notify(); // keep the ages moving
       this.lookAtAgents(cx);
       this.lookAtWorktrees(cx);
       this.checkDeploys(cx);
     });
+  }
+
+  // Without props.repo the panel follows the focused terminal. A new folder is resolved;
+  // the same repo again costs nothing: no resolve, no fetch (if the repo hasn't changed
+  // there is nothing to do).
+  followFocus(cx) {
+    if (this.pinned) return;
+    const where = focusedPlace();
+    const key = where ? `${where.on ?? ""}|${where.cwd}` : "";
+    if (key === this.placeKey) return;
+    this.placeKey = key;
+    this.place = where;
+    if (!where) {
+      this.focusToken++;
+      if (this.follow) { this.follow = null; this.requests = []; this.merged = []; this.order = null; this.at = 0; }
+      this.error = "Focus a terminal in a GitLab or GitHub repo.";
+      return cx.notify();
+    }
+    const token = ++this.focusToken;
+    cx.spawn(async (cx) => {
+      const found = await projectOfPlace(where, await readForges()).catch(() => null);
+      if (token !== this.focusToken) return; // the focus moved on while resolving
+      if (sameRepo(found, this.follow)) return; // the same repo: nothing to do
+      this.follow = found;
+      this.requests = []; this.merged = []; this.order = null; this.at = 0; this.error = null;
+      this.asked = 0;
+      if (found) this.refresh(cx, -1, false); // its cache at once, then ask when due
+      else this.error = "No GitLab or GitHub repo in the focused terminal's folder.";
+      cx.notify();
+    });
+  }
+
+  // The project this panel shows: props.repo pins it; without one it follows the focus.
+  project() { return this.pinned ? projectOf(props() ?? {}) : this.follow; }
+
+  // The checkout it works in: props.folder when pinned, else the focused folder.
+  folderFor(project) {
+    return this.pinned ? checkoutOf((props() ?? {}).folder, spaces(), project.on, project.repo) : (this.place?.cwd ?? null);
   }
 
   // Where the agents are, from Herdr (cheap; read again on every render).
@@ -93,9 +168,9 @@ export default class ForgeRequests extends View {
   // of minutes while merged requests are listed.
   lookAtWorktrees(cx) {
     if (!worktreesDue(this.worktrees, this.merged)) return;
-    const p = props() ?? {};
-    const project = projectOf(p);
-    const folder = checkoutOf(p.folder, spaces(), project.on, project.repo);
+    const project = this.project();
+    if (!project?.repo) return;
+    const folder = this.folderFor(project);
     cx.spawn(async (cx) => {
       await listWorktrees(this.worktrees, { folder, on: project.on }, H);
       cx.notify();
@@ -104,7 +179,7 @@ export default class ForgeRequests extends View {
 
   // Types into the agent that owns a request (hc send: as if you typed it and pressed Enter).
   ask(target, kind, r, cx) {
-    const { terms } = projectOf(props() ?? {});
+    const { terms } = this.project() ?? projectOf(props() ?? {});
     this.confirming = null;
     this.busy = { ...this.busy, [r.iid]: "Asking…" };
     this.notice = null;
@@ -130,8 +205,9 @@ export default class ForgeRequests extends View {
     const p = props() ?? {};
     const due = claimChecks(this.shownMerged, p.deploy, this.checks);
     if (!due.length) return;
-    const project = projectOf(p);
-    const folder = checkoutOf(p.folder, spaces(), project.on, project.repo);
+    const project = this.project();
+    if (!project?.repo) return;
+    const folder = this.folderFor(project);
     cx.spawn(async (cx) => {
       await runChecks(due, { project, deploy: p.deploy, folder, cs: this.checks }, { exec, forge: this.forge, notify, win: () => window()?.platform === "windows" }, () => cx.notify());
     });
@@ -144,9 +220,9 @@ export default class ForgeRequests extends View {
     this.notice = null;
     cx.notify();
     cx.spawn(async (cx) => {
-      const p = props() ?? {};
-      const project = projectOf(p);
-      const folder = checkoutOf(p.folder, spaces(), project.on, project.repo);
+      const project = this.project();
+      if (!project?.repo) { this.done(m.iid); return cx.notify(); }
+      const folder = this.folderFor(project);
       const plan = await planCleanup(m, owners, { project, folder, look: this.look, worktrees: this.worktrees,
         listed: shared("forge.requestAgents")?.[m.url] }, H);
       this.done(m.iid);
@@ -205,11 +281,13 @@ export default class ForgeRequests extends View {
 
   // What a rebase of r must also do about clashing migrations ("" when nothing).
   clashOf(r) {
-    return clashText(this.facts.get(r.iid)?.clashes ?? [], projectOf(props() ?? {}).terms);
+    return clashText(this.facts.get(r.iid)?.clashes ?? [], (this.project() ?? projectOf(props() ?? {})).terms);
   }
 
   refresh(cx, maxAge, force) {
-    const { provider, host, repo, on } = projectOf(props() ?? {});
+    const project = this.project();
+    if (!project) return;
+    const { provider, host, repo, on } = project;
     if (!provider || !repo) return;
     if (this.loading) {
       this.again = { maxAge: Math.min(maxAge, this.again?.maxAge ?? maxAge), force: force || Boolean(this.again?.force) };
@@ -262,7 +340,9 @@ export default class ForgeRequests extends View {
   // Merge only the commit the list showed (its sha), so a later push isn't merged unseen.
   // The button hides while CI runs; if it started since the list loaded, the forge sets auto-merge.
   merge(r, cx) {
-    const { provider, host, repo, on } = projectOf(props() ?? {});
+    const project = this.project();
+    if (!project) return;
+    const { provider, host, repo, on } = project;
     this.confirming = null;
     this.busy = { ...this.busy, [r.iid]: "Merging…" };
     this.notice = null;
@@ -286,7 +366,7 @@ export default class ForgeRequests extends View {
 
   // A toast as well as the line under the row: the row may be scrolled away by then.
   toast(r, what, { text, error }) {
-    const { terms } = projectOf(props() ?? {});
+    const { terms } = this.project() ?? projectOf(props() ?? {});
     try {
       notify({ title: `${what} · ${terms.reqPrefix}${r.iid}`, body: `${r.title ?? ""}\n${text}`.trim(),
         level: error ? "error" : "success" });
@@ -300,9 +380,9 @@ export default class ForgeRequests extends View {
   }
 
   act(a, r, cx) {
-    const p = props() ?? {};
-    const project = projectOf(p);
-    const folder = checkoutOf(p.folder, spaces(), project.on, project.repo);
+    const project = this.project();
+    if (!project) return;
+    const folder = this.folderFor(project);
     const agent = a.task != null || Boolean(a.agent);
     this.confirming = null;
     this.busy = { ...this.busy, [r.iid]: agent ? "Starting…" : "Running…" };
@@ -451,9 +531,10 @@ export default class ForgeRequests extends View {
   render(_cx) {
     this.drawn = Date.now();
     const t = theme(), p = props() ?? {};
-    const project = projectOf(p);
+    const followed = this.project();
+    const project = followed ?? projectOf(p);
     const { terms, repo } = project;
-    const usable = Boolean(project.provider && repo);
+    const usable = Boolean(followed && project.provider && repo);
 
     const header = this.chrome.header(t, {
       title: `Open ${terms.request}s`, count: usable ? this.requests.length : null, sub: repo,
@@ -463,7 +544,9 @@ export default class ForgeRequests extends View {
     if (this.chrome.collapsed()) return v_flex().id("requests").size_full().min_h(0).bg(t.background).child(header);
 
     let body;
-    if (!project.provider) {
+    if (!this.pinned && !followed) {
+      body = note(t, this.error ?? "Focus a terminal in a GitLab or GitHub repo.");
+    } else if (!project.provider) {
       body = note(t, `${project.host} isn't a forge this panel supports yet (GitLab, GitHub).`);
     } else if (!repo) {
       body = note(t, "No repo set (props.repo).");
