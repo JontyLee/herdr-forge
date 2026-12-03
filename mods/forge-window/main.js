@@ -5,7 +5,7 @@ import {
 } from "herdr";
 import { parseRemote, providerForHost, runScript } from "./lib.js";
 import { PANELS, RESOLVE, RESOLVE_PS, parseConfig, parseFields, forgeLayout, keptBlocks, otherProjects, projectFrom, withConfig, withTimeout,
-  rememberedProject, panelSelectionKey, selectedPanels, togglePanel, panelLabel } from "./window.js";
+  rememberedProject, panelSelectionKey, selectedPanels, togglePanel, panelLabel, usableProject } from "./window.js";
 import { button, pill } from "./ui.js";
 
 // Forge: ctrl-shift-f (keys.json: "mod.open:forge-window") turns the whole Herdr window into
@@ -140,6 +140,33 @@ export default class Forge extends View {
     this.known = new Map();
     cx.spawn(async (cx) => { this.config = await readConfig(); this.configReady = true; cx.notify(); });
     this.scan(cx);
+    // Follow the focused terminal: when the focus moves to another repo, show that
+    // project's Forge. Only a change of focus acts, so a project picked with "Other
+    // project" stays until the focus moves somewhere else, and nothing is looked up
+    // again while the focus stays in the same repo.
+    this.focusKey = null;
+    this.focusToken = 0;
+    cx.timer.every(2000, (cx) => { if (this.configReady) this.followFocus(cx); });
+  }
+
+  followFocus(cx) {
+    const where = focusedFolder();
+    const key = where ? `${where.on ?? ""}\t${where.cwd}` : "";
+    if (key === this.focusKey) return; // the focus hasn't moved: nothing to do
+    this.focusKey = key;
+    if (!where) return;
+    const token = ++this.focusToken;
+    cx.spawn(async (cx) => {
+      let project;
+      try { project = await resolve(where, this.config); } catch { return; }
+      if (token !== this.focusToken) return; // the focus moved on while resolving
+      if (!usableProject(project)) return;
+      const cur = state().project;
+      if (usableProject(cur) && cur.provider === project.provider && cur.host === project.host
+        && cur.repo === project.repo && (cur.on ?? null) === (project.on ?? null)) return; // same repo
+      await show(project, this.config);
+      cx.notify();
+    });
   }
 
   // Looks up the repo of each space whose entry is missing, stale (SPACES_EVERY, or

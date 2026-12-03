@@ -13,11 +13,12 @@ const B = { provider: "github", host: "github.com", repo: "acme/b", on: "remote"
 
 function harness(saved, noRepo = false, spaces = [{ id: "a", folder: A.folder, machine: null }]) {
   const state = new Map([["layout", "main"], ["forge-window.state", saved ?? {}]]);
-  const files = new Map(), tasks = [], calls = [], notices = [], controls = { failWrites: false };
+  const files = new Map(), tasks = [], calls = [], notices = [], timers = [], controls = { failWrites: false };
+  const focus = { space: "a", tab: "ta", cwd: A.folder };
   const platform = { ...logic, parseRemote, providerForHost, runScript, View: class {},
     shared: (k) => state.get(k), setShared: (k, v) => state.set(k, v),
     props: () => ({ overlay: "launcher" }), appHome: () => "/app",
-    focused: () => ({ space: "a", tab: "ta", cwd: A.folder }),
+    focused: () => focus,
     panes: () => [], spaces: () => spaces,
     readTextFile: async (p) => files.get(p) ?? null,
     writeTextFile: async (p, text) => { if (controls.failWrites) throw new Error("file changed"); files.set(p, text); },
@@ -31,10 +32,11 @@ function harness(saved, noRepo = false, spaces = [{ id: "a", folder: A.folder, m
   };
   const Forge = new Function(...Object.keys(platform), source)(...Object.values(platform));
   // sleep never resolves, so a look's timeout never wins over the fake exec.
-  const cx = { notify() {}, spawn: (fn) => tasks.push(fn), focus_handle: () => ({ focus() {} }), sleep: () => new Promise(() => {}) };
+  const cx = { notify() {}, spawn: (fn) => tasks.push(fn), focus_handle: () => ({ focus() {} }), sleep: () => new Promise(() => {}),
+    timer: { every: (_ms, fn) => timers.push(fn) } };
   const flush = async () => { while (tasks.length) await tasks.shift()(cx); };
   const launch = async () => { const v = new Forge(); v.init({}, cx); await flush(); return v; };
-  return { state, files, calls, notices, controls, Forge, cx, flush, launch };
+  return { state, files, calls, notices, controls, timers, focus, Forge, cx, flush, launch };
 }
 
 test("reopening uses the saved project instead of the focused terminal", async () => {
@@ -51,6 +53,26 @@ test("first open still discovers the focused repository", async () => {
   await h.launch();
   assert.equal(h.calls.length, 1);
   assert.deepEqual(h.state.get("forge-window.state").project, A);
+});
+
+test("the bar follows the focus to another repo, and does nothing while it stays", async () => {
+  const h = harness({ project: A }, false, [{ id: "a", folder: A.folder, machine: null },
+    { id: "b", folder: B.folder, machine: B.on }]);
+  await h.launch(); // the launcher shows A's Forge
+  const bar = new h.Forge();
+  bar.initBar(h.cx);
+  await h.flush();
+  const tick = async () => { h.timers.forEach((fn) => fn(h.cx)); await h.flush(); };
+  await tick(); // records the focus it starts on: A, already shown
+  assert.deepEqual(h.state.get("forge-window.state").project, A);
+  const looks = h.calls.length;
+  h.focus.space = "b"; h.focus.cwd = B.folder; // the focus moved to B's repo
+  await tick();
+  assert.deepEqual(h.state.get("forge-window.state").project, B, "followed the focus to B");
+  assert.ok(h.calls.length > looks, "it resolved B's folder");
+  const after = h.calls.length;
+  await tick(); // the same focus again: nothing to resolve, nothing to show
+  assert.equal(h.calls.length, after, "nothing is looked up again while the focus stays");
 });
 
 test("choosing another project survives toggling Back and a serialized restart", async () => {
