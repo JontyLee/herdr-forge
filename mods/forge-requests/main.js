@@ -1,9 +1,10 @@
 import { View, div, svg, image } from "gpui-kit";
-import { v_flex, h_flex } from "gpui-base";
+import { v_flex, h_flex, TextareaState, Textarea, TextView } from "gpui-base";
 import {
-  exec, readTextFile, appHome, props, theme, shared, agents, terminals, panes, run, spaces, knownAgents, openOverlay, notify,
+  exec, readTextFile, appHome, props, theme, shared, agents, terminals, panes, run, spaces, knownAgents, openOverlay, closeOverlay, notify, window, focused,
 } from "herdr";
-import { CI, forgeClient, projectOf, actionList, matches, runAction, describe, actionLabel, fill, ago, agoAt, openUrl } from "./lib.js";
+import { CI, forgeClient, projectOf, actionList, matches, runAction, describe, actionLabel, fill, ago, agoAt,
+  parseRemote, providerForHost, runScript, RESOLVE, RESOLVE_PS, parseFields } from "./lib.js";
 import { Chrome, button, chip, note, pill, staleError } from "./ui.js";
 import { liveAgents, ownersOf, withShared, askTarget, placesOf, lookState, claimLooks, lookAt } from "./agents.js";
 import {
@@ -33,13 +34,53 @@ const message = (e) => String(e?.message ?? e);
 
 const ORDER_EVERY = 300;             // seconds: how far behind and changed files, per open request
 // Herdr's functions the shared agent and cleanup flows use (agents.js, cleanup.js).
-const H = { exec, agents, panes, terminals };
+// win: this computer is Windows, so their scripts run in PowerShell (lib.js runScript).
+const H = { exec, agents, panes, terminals, win: () => window()?.platform === "windows" };
+
+// The focused terminal's folder and machine: what a panel without props.repo follows
+// (the same pick as forge-window's launcher).
+function focusedPlace() {
+  const f = focused();
+  if (!f) return null;
+  const sp = spaces().find((s) => s.id === f.space);
+  const inTab = panes().filter((p) => p.tab === f.tab && p.cwd);
+  const cwd = f.cwd ?? inTab.find((p) => p.focused)?.cwd ?? inTab[0]?.cwd ?? sp?.folder;
+  return cwd ? { on: sp?.machine ?? null, cwd } : null;
+}
+
+// The project a folder belongs to (null outside a repo, or on a host no forge here serves).
+async function projectOfPlace(where, forges) {
+  const r = await runScript({ exec }, { sh: RESOLVE, ps: RESOLVE_PS },
+    { cwd: where.cwd, on: where.on, win: (where.on ?? null) == null && typeof window === "function" && window()?.platform === "windows" });
+  const f = parseFields(r.stdout);
+  const remote = f.top ? parseRemote(f.url ?? "") : null;
+  const provider = remote ? providerForHost(remote.host, forges) : null;
+  // projectOf fills in `terms` (the forge's own words), which every path here uses.
+  return remote && provider ? { ...projectOf({ provider, host: remote.host, repo: remote.path, on: where.on ?? null }), folder: f.top } : null;
+}
+
+const sameRepo = (a, b) => Boolean(a && b && a.provider === b.provider && a.host === b.host && a.repo === b.repo && (a.on ?? null) === (b.on ?? null));
+
+// The forges forge.json maps (self-hosted hosts), as the launcher reads them.
+async function readForges() {
+  try { return (JSON.parse(await readTextFile(`${appHome()}/forge.json`)) ?? {}).forges ?? {}; } catch { return {}; }
+}
 
 export default class ForgeRequests extends View {
   init(_props, cx) {
+    // Opened as a dialog for one of my upstream requests (openUpstream): its conversation,
+    // and the writes its author may make there.
+    const up = (props() ?? {}).upstream;
+    if (up?.repo && props()?.iid != null) return this.initUpstream(up, props().iid, cx);
     this.forge = forgeClient({ exec, readTextFile }, `${appHome()}/mods/${MOD}/forge.py`);
-    this.chrome = new Chrome(MOD, { repo: props()?.repo }, { width: 440, height: 600 });
+    // props.repo pins the panel; without one it follows the focused terminal's repo.
+    this.pinned = Boolean((props() ?? {}).repo);
+    this.chrome = new Chrome(MOD, this.pinned ? { repo: props().repo } : {}, { width: 440, height: 600 });
     this.chrome.attach(cx);
+    this.follow = null;   // the focused project, when not pinned
+    this.place = null;    // { on, cwd } the focus was last resolved from
+    this.placeKey = null;
+    this.focusToken = 0;  // a resolve still running is dropped when the focus moves on
     this.requests = [];
     this.at = 0;            // when forge.py fetched them (epoch s)
     this.error = null;
@@ -54,6 +95,7 @@ export default class ForgeRequests extends View {
     this.look = lookState();  // git: place key -> { branch, remote, head, top, linked, at }
     this.merged = [];         // merged lately (forge.py `merged`), newest first
     this.mergedError = null;
+    this.upstream = null;     // { repo, requests }: PRs I sent to this fork's upstream (read-only)
     this.checks = checkState(); // checks: merge sha -> { state: "yes"|"no"|"error", text, at } from props.deploy
     this.shownMerged = [];    // the merged rows on screen, from the last render
     this.worktrees = worktreeState(); // the checkout's linked worktrees (parseWorktrees)
@@ -63,12 +105,195 @@ export default class ForgeRequests extends View {
     // Only while on screen and not collapsed; showing it again asks at once if it's due.
     cx.timer.every(1000, (cx) => {
       if (!this.chrome.visible()) return;
+      this.followFocus(cx);
       if (Date.now() - this.asked >= POLL * 1000) this.refresh(cx, POLL, false);
       else if (Date.now() - this.drawn >= 30000) cx.notify(); // keep the ages moving
       this.lookAtAgents(cx);
       this.lookAtWorktrees(cx);
       this.checkDeploys(cx);
     });
+  }
+
+  // ---- one upstream request, as a dialog ----
+  //
+  // props.upstream = { provider, host, repo, remote, on }: `repo` is our fork (the
+  // upstream-* commands resolve its parent), `remote` the parent's name for the header;
+  // props.iid: the request's number there. Everything offered here (comment, close/reopen,
+  // ready/draft) is allowed to the request's author on a public upstream; merge isn't.
+
+  initUpstream(up, iid, cx) {
+    this.up = up;
+    this.iid = Number(iid);
+    this.forge = forgeClient({ exec, readTextFile }, `${appHome()}/mods/${MOD}/forge.py`);
+    this.show = null;     // { repo, pr, comments, at, error }
+    this.error = null;
+    this.busy = false;    // a write or reload in flight
+    this.notice = null;
+    this.comment = TextareaState.new({ placeholder: "Comment (posted on the upstream)", rows: 3 });
+    this.load(cx, 0, false);
+  }
+
+  load(cx, maxAge, force) {
+    cx.spawn(async (cx) => {
+      try {
+        const out = await this.forge(["upstream-show", this.up.provider, this.up.host, this.up.repo, this.iid, maxAge, force ? 1 : 0],
+          { on: this.up.on });
+        if (out?.pr || out?.comments) this.show = out;
+        this.error = out?.error ?? null;
+      } catch (e) {
+        this.error = message(e);
+      }
+      cx.notify();
+    });
+  }
+
+  // One write (comment, close/reopen, ready/draft), then the conversation as it is now.
+  upstreamWrite(cmd, cx) {
+    if (this.busy) return;
+    this.busy = true;
+    this.notice = null;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const out = await this.forge(cmd, { on: this.up.on });
+        if (out?.pr || out?.comments) this.show = out;
+        if (out?.error) throw new Error(out.error);
+        if (cmd[0] === "upstream-comment") this.comment.set_value("");
+        this.notice = "Saved";
+      } catch (e) {
+        this.notice = message(e);
+      } finally {
+        this.busy = false;
+        cx.notify();
+      }
+    });
+  }
+
+  renderUpstream() {
+    const t = theme();
+    const p = this.show?.pr;
+    const terms = projectOf({ provider: this.up.provider, host: this.up.host }).terms;
+    const repo = this.show?.repo ?? this.up.remote ?? this.up.repo;
+    const open = p?.state === "open" || p?.state === "opened";
+    const state = open ? "Open" : p?.state === "merged" ? "Merged" : "Closed";
+    const canWrite = Boolean(p) && !this.busy;
+    const btn = (id, label, onClick, opts) => canWrite
+      ? button(t, id, label, onClick, opts)
+      : div().id(id).flex_none().px(8).py(2).rounded(5).bg(t.raised).opacity(0.5).text_size(11.5).text_color(t.dim).child(label);
+    const wcmd = (kind, extra) => [kind, this.up.provider, this.up.host, this.up.repo, this.iid, ...extra];
+    return v_flex().id("upstream-pr").size_full().min_h(0).bg(t.background).text_color(t.foreground)
+      .child(h_flex().gap(8).items_center().px(14).pt(12).pb(6)
+        .child(div().flex_1().min_w(0).truncate().text_size(15).font_semibold()
+          .child(p ? `${terms.reqPrefix}${p.iid} ${p.title}` : `Upstream ${terms.request}`))
+        .child(button(t, "up-open", "↗", (cx) => p && cx.open_url(p.url), { tooltip: `Open on ${terms.name}` }))
+        .child(button(t, "up-close", "Close", () => closeOverlay(props().overlay), { tooltip: "Close this dialog" })))
+      .when(Boolean(this.error), (e) => e.child(div().px(14).pb(4).text_size(11.5).text_color(t.ansi1).child(this.error)))
+      .when(!p, (e) => e.child(div().px(14).text_size(12).text_color(t.muted).child("Loading…")))
+      .when(Boolean(p), (e) => e
+        .child(h_flex().gap(8).px(14).pb(6).text_size(11).text_color(t.muted).flex_wrap()
+          .child(div().text_color(open ? t.ansi2 : t.ansi5).child(state))
+          .when(p.draft, (e2) => e2.child(div().child("Draft")))
+          .child(div().child(repo))
+          .when(Boolean(p.author), (e2) => e2.child(div().child(`by ${p.author}`)))
+          .when(Boolean(p.target), (e2) => e2.child(div().child(`→ ${p.target}`)))
+          .when(p.updated_ms != null, (e2) => e2.child(div().id("up-updated").tooltip(`Updated ${agoAt(p.updated_ms)}`).child(ago(p.updated_ms)))))
+        .child(h_flex().gap(6).px(14).pb(6).flex_wrap().items_center()
+          .child(btn("up-state", open ? "Close" : "Reopen", (cx) => this.upstreamWrite(wcmd("upstream-state", [open ? "close" : "open"]), cx)))
+          .child(p.draft
+            ? btn("up-ready", "Ready for review", (cx) => this.upstreamWrite(wcmd("upstream-ready", ["1"]), cx),
+              { tooltip: "Marks the request ready on the upstream" })
+            : btn("up-draft", "Convert to draft", (cx) => this.upstreamWrite(wcmd("upstream-ready", ["0"]), cx),
+              { tooltip: "Marks the request as a draft on the upstream" }))
+          .when(Boolean(this.notice), (e2) => e2.child(div().text_size(11.5).text_color(this.notice === "Saved" ? t.muted : t.ansi1).child(this.notice))))
+        .child(v_flex().flex_1().min_h(0).overflow_y_scrollbar().px(14).gap(6)
+          .when(Boolean(p.body), (e2) => e2.child(v_flex().gap(2).p(8).rounded(6).bg(t.raised)
+            .child(div().text_size(11).text_color(t.dim).child(`${p.author ?? ""} opened this`))
+            .child(div().w_full().text_size(12.5).child(TextView.markdown("up-body", p.body)))))
+          .when(!(this.show.comments ?? []).length, (e2) => e2.child(div().text_size(11.5).text_color(t.dim).child("No comments yet.")))
+          .children((this.show.comments ?? []).map((c, k) => v_flex().id(`up-note-${k}`).gap(2).p(8).rounded(6).bg(t.raised)
+            .when(c.kind === "review", (e2) => e2.border_1().border_color(
+              c.state === "approved" ? t.ansi2 : c.state === "changes_requested" ? t.ansi1 : t.border))
+            .child(h_flex().gap(6).text_size(11).text_color(t.dim)
+              .child(div().text_color(c.state === "approved" ? t.ansi2 : c.state === "changes_requested" ? t.ansi1 : t.muted)
+                .child(c.author ?? "someone"))
+              .when(Boolean(c.state), (e2) => e2.child(div().text_color(t.dim).child(c.state.replace(/_/g, " "))))
+              .when(c.system, (e2) => e2.child(div().text_color(t.dim).child("system")))
+              .child(div().text_size(10).tooltip(c.created_ms != null ? `Posted ${agoAt(c.created_ms)}` : "").child(ago(c.created_ms))))
+            .child(div().w_full().text_size(12).when(c.kind === "review" && !String(c.body ?? "").trim(), (e2) => e2.text_color(t.muted))
+              .child(TextView.markdown(`up-note-${k}-body`, c.body ?? ""))))))
+        .child(v_flex().gap(6).px(14).py(10).border_t(1).border_color(t.border)
+          .child(div().id("up-comment-box").rounded(6).border_1().border_color(t.border).p(6).cursor_text()
+            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+            .child(Textarea.new(this.comment).w_full().text_size(12).text_color(t.foreground)))
+          .child(h_flex().justify_end()
+            .child(btn("up-post", "Comment", (cx) => {
+              const body = this.comment.value().trim();
+              if (body) this.upstreamWrite(wcmd("upstream-comment", [body]), cx);
+            }, { tone: "primary", tooltip: "Posts a comment on the upstream request" })))));
+  }
+
+  // Without props.repo the panel follows the focused terminal. A new folder is resolved;
+  // the same repo again costs nothing: no resolve, no fetch (if the repo hasn't changed
+  // there is nothing to do).
+  followFocus(cx) {
+    if (this.pinned) return;
+    const where = focusedPlace();
+    const key = where ? `${where.on ?? ""}|${where.cwd}` : "";
+    if (key === this.placeKey) return;
+    this.placeKey = key;
+    this.place = where;
+    if (!where) {
+      this.focusToken++;
+      if (this.follow) { this.follow = null; this.requests = []; this.merged = []; this.upstream = null; this.order = null; this.at = 0; }
+      this.error = "Focus a terminal in a GitLab or GitHub repo.";
+      return cx.notify();
+    }
+    const token = ++this.focusToken;
+    cx.spawn(async (cx) => {
+      let found;
+      try { found = await projectOfPlace(where, await readForges()); }
+      catch { this.placeKey = null; return; } // this look failed: try again on the next tick
+      if (token !== this.focusToken) return; // the focus moved on while resolving
+      if (sameRepo(found, this.follow)) return; // the same repo: nothing to do
+      this.follow = found;
+      this.requests = []; this.merged = []; this.upstream = null; this.order = null; this.at = 0; this.error = null;
+      this.asked = 0;
+      if (found) this.refresh(cx, -1, false); // its cache at once, then ask when due
+      else this.error = "No GitLab or GitHub repo in the focused terminal's folder.";
+      cx.notify();
+    });
+  }
+
+  // The project this panel shows: props.repo pins it; without one it follows the focus.
+  project() { return this.pinned ? projectOf(props() ?? {}) : this.follow; }
+
+  // Open PRs I sent to this fork's upstream, from the last `requests` answer ([]: none,
+  // or this project isn't a fork).
+  upstreamRequests() { return this.upstream?.requests ?? []; }
+
+  // Opens one of my upstream requests as a dialog: its description and conversation, a
+  // comment box, Close/Reopen and ready/draft. Everything there is a write its author may
+  // make on the upstream; merge and review buttons aren't offered.
+  openUpstream(r, _cx) {
+    const project = this.project();
+    if (!project) return;
+    try {
+      openOverlay({ mod: MOD, kind: "dialog", width: 680, height: 640,
+        // repo: our fork — the upstream-* commands resolve the parent from it (the fork is
+        // the one that knows it's a fork). remote: the parent's name, for the header until
+        // the answer says it.
+        props: { upstream: { provider: project.provider, host: project.host, repo: project.repo,
+            remote: this.upstream.repo, on: project.on ?? null }, iid: r.iid } });
+    } catch { /* no overlay support: the row's link still works */ }
+  }
+
+  // The checkout it works in: props.folder when pinned, else the focused folder. The
+  // follow case takes it from the resolved project, not this.place: while a new folder's
+  // project is still being resolved, this.place is already the new folder but this.follow
+  // (the rows on screen, their merge shas) is the old project's — a deploy check now
+  // would run the old project's check in the new folder.
+  folderFor(project) {
+    return this.pinned ? checkoutOf((props() ?? {}).folder, spaces(), project.on, project.repo) : (project.folder ?? null);
   }
 
   // Where the agents are, from Herdr (cheap; read again on every render).
@@ -92,9 +317,9 @@ export default class ForgeRequests extends View {
   // of minutes while merged requests are listed.
   lookAtWorktrees(cx) {
     if (!worktreesDue(this.worktrees, this.merged)) return;
-    const p = props() ?? {};
-    const project = projectOf(p);
-    const folder = checkoutOf(p.folder, spaces(), project.on, project.repo);
+    const project = this.project();
+    if (!project?.repo) return;
+    const folder = this.folderFor(project);
     cx.spawn(async (cx) => {
       await listWorktrees(this.worktrees, { folder, on: project.on }, H);
       cx.notify();
@@ -103,7 +328,7 @@ export default class ForgeRequests extends View {
 
   // Types into the agent that owns a request (hc send: as if you typed it and pressed Enter).
   ask(target, kind, r, cx) {
-    const { terms } = projectOf(props() ?? {});
+    const { terms } = this.project() ?? projectOf(props() ?? {});
     this.confirming = null;
     this.busy = { ...this.busy, [r.iid]: "Asking…" };
     this.notice = null;
@@ -129,10 +354,11 @@ export default class ForgeRequests extends View {
     const p = props() ?? {};
     const due = claimChecks(this.shownMerged, p.deploy, this.checks);
     if (!due.length) return;
-    const project = projectOf(p);
-    const folder = checkoutOf(p.folder, spaces(), project.on, project.repo);
+    const project = this.project();
+    if (!project?.repo) return;
+    const folder = this.folderFor(project);
     cx.spawn(async (cx) => {
-      await runChecks(due, { project, deploy: p.deploy, folder, cs: this.checks }, { exec, forge: this.forge, notify }, () => cx.notify());
+      await runChecks(due, { project, deploy: p.deploy, folder, cs: this.checks }, { exec, forge: this.forge, notify, win: () => window()?.platform === "windows" }, () => cx.notify());
     });
   }
 
@@ -143,9 +369,9 @@ export default class ForgeRequests extends View {
     this.notice = null;
     cx.notify();
     cx.spawn(async (cx) => {
-      const p = props() ?? {};
-      const project = projectOf(p);
-      const folder = checkoutOf(p.folder, spaces(), project.on, project.repo);
+      const project = this.project();
+      if (!project?.repo) { this.done(m.iid); return cx.notify(); }
+      const folder = this.folderFor(project);
       const plan = await planCleanup(m, owners, { project, folder, look: this.look, worktrees: this.worktrees,
         listed: shared("forge.requestAgents")?.[m.url] }, H);
       this.done(m.iid);
@@ -165,7 +391,7 @@ export default class ForgeRequests extends View {
     cx.notify();
     cx.spawn(async (cx) => {
       const { said, failed } = await runCleanup(m, plan, { look: this.look, worktrees: this.worktrees },
-        { exec, run, sleep: (ms) => cx.sleep(ms) });
+        { exec, run, sleep: (ms) => cx.sleep(ms), win: () => window()?.platform === "windows" });
       const text = [...said, ...failed].join("; ") || "Done";
       this.notice = { iid: m.iid, text: text[0].toUpperCase() + text.slice(1), error: failed.length > 0 };
       this.toast(m, failed.length ? "Clean up incomplete" : "Cleaned up", this.notice);
@@ -204,16 +430,23 @@ export default class ForgeRequests extends View {
 
   // What a rebase of r must also do about clashing migrations ("" when nothing).
   clashOf(r) {
-    return clashText(this.facts.get(r.iid)?.clashes ?? [], projectOf(props() ?? {}).terms);
+    return clashText(this.facts.get(r.iid)?.clashes ?? [], (this.project() ?? projectOf(props() ?? {})).terms);
   }
 
   refresh(cx, maxAge, force) {
-    const { provider, host, repo, on } = projectOf(props() ?? {});
+    const project = this.project();
+    if (!project) return;
+    const { provider, host, repo, on } = project;
     if (!provider || !repo) return;
     if (this.loading) {
       this.again = { maxAge: Math.min(maxAge, this.again?.maxAge ?? maxAge), force: force || Boolean(this.again?.force) };
       return;
     }
+    // Still the project we asked about? While the answer was coming the panel may have
+    // moved on (the focus went to another repo, followFocus cleared the lists): the old
+    // repo's requests under the new repo's header invite a merge of B's repo with A's
+    // iid, so a late answer is dropped.
+    const mine = () => sameRepo(this.project(), project);
     this.loading = true;
     this.asked = Date.now();
     cx.notify();
@@ -221,23 +454,28 @@ export default class ForgeRequests extends View {
       try {
         const out = await this.forge(["requests", provider, host, repo, maxAge, force ? 1 : 0], { on });
         // With an error the requests are the last good ones: show both.
-        if (Array.isArray(out?.requests)) this.requests = out.requests;
-        this.at = out?.at ?? this.at;
-        this.error = out?.error ?? null;
+        if (mine()) {
+          if (Array.isArray(out?.requests)) this.requests = out.requests;
+          if (out?.upstream !== undefined) this.upstream = out.upstream; // { repo, requests } | null
+          this.at = out?.at ?? this.at;
+          this.error = out?.error ?? null;
+        }
       } catch (e) {
-        this.error = message(e);
+        if (mine()) this.error = message(e);
       }
       cx.notify();
       try {
         const out = await this.forge(["merged", provider, host, repo, maxAge, force ? 1 : 0], { on });
-        if (Array.isArray(out?.merged)) {
-          this.merged = out.merged;
-          // Confirmed before (by this window or another): final, no need to check again.
-          seedChecks(this.merged, this.checks);
+        if (mine()) {
+          if (Array.isArray(out?.merged)) {
+            this.merged = out.merged;
+            // Confirmed before (by this window or another): final, no need to check again.
+            seedChecks(this.merged, this.checks);
+          }
+          this.mergedError = out?.error ?? null;
         }
-        this.mergedError = out?.error ?? null;
       } catch (e) {
-        this.mergedError = message(e);
+        if (mine()) this.mergedError = message(e);
       }
       cx.notify();
       // Less often than the list: one call per open request. Errors keep the last answer
@@ -246,7 +484,7 @@ export default class ForgeRequests extends View {
         const age = maxAge < 0 ? -1 : Math.max(maxAge, ORDER_EVERY);
         const pattern = migrationPattern((props() ?? {}).migrations) ?? "";
         const out = await this.forge(["order", provider, host, repo, age, force ? 1 : 0, pattern], { on });
-        if (out?.requests) this.order = out;
+        if (out?.requests && mine()) this.order = out;
       } catch {
       } finally {
         this.loading = false;
@@ -261,7 +499,9 @@ export default class ForgeRequests extends View {
   // Merge only the commit the list showed (its sha), so a later push isn't merged unseen.
   // The button hides while CI runs; if it started since the list loaded, the forge sets auto-merge.
   merge(r, cx) {
-    const { provider, host, repo, on } = projectOf(props() ?? {});
+    const project = this.project();
+    if (!project) return;
+    const { provider, host, repo, on } = project;
     this.confirming = null;
     this.busy = { ...this.busy, [r.iid]: "Merging…" };
     this.notice = null;
@@ -285,7 +525,7 @@ export default class ForgeRequests extends View {
 
   // A toast as well as the line under the row: the row may be scrolled away by then.
   toast(r, what, { text, error }) {
-    const { terms } = projectOf(props() ?? {});
+    const { terms } = this.project() ?? projectOf(props() ?? {});
     try {
       notify({ title: `${what} · ${terms.reqPrefix}${r.iid}`, body: `${r.title ?? ""}\n${text}`.trim(),
         level: error ? "error" : "success" });
@@ -299,9 +539,9 @@ export default class ForgeRequests extends View {
   }
 
   act(a, r, cx) {
-    const p = props() ?? {};
-    const project = projectOf(p);
-    const folder = checkoutOf(p.folder, spaces(), project.on, project.repo);
+    const project = this.project();
+    if (!project) return;
+    const folder = this.folderFor(project);
     const agent = a.task != null || Boolean(a.agent);
     this.confirming = null;
     this.busy = { ...this.busy, [r.iid]: agent ? "Starting…" : "Running…" };
@@ -311,7 +551,7 @@ export default class ForgeRequests extends View {
       try {
         if (agent && !folder) throw new Error("No checkout of the repo found (set props.folder).");
         const res = await runAction(a, itemOf(r, project, this.facts.get(r.iid)), { on: project.on, folder },
-          { exec, run, spaces, knownAgents, openOverlay });
+          { exec, run, spaces, knownAgents, openOverlay, win: () => window()?.platform === "windows" });
         if (res?.text) this.notice = { iid: r.iid, text: res.text, error: false };
         this.toast(r, a.label, { text: res?.text || (agent ? "Agent started" : "Done"), error: false });
       } catch (e) {
@@ -334,7 +574,7 @@ export default class ForgeRequests extends View {
     return div().id(`ci-${r.iid}`).flex_none().px(2).rounded(3).text_size(12).text_color(color).cursor_pointer()
       .hover((s) => s.bg(t.hover))
       .tooltip(`CI ${ci.status.replace(/_/g, " ")}${what}${when}`)
-      .on_click((_e, cx) => { cx.stop_propagation(); openUrl(exec, ci.url); })
+      .on_click((_e, cx) => { cx.stop_propagation(); cx.open_url(ci.url); })
       .child(glyph ?? svg(SPINNER).size(11).text_color(color).spin(900));
   }
 
@@ -400,6 +640,29 @@ export default class ForgeRequests extends View {
       .child(icon).child(div().child(label));
   }
 
+  // A request I sent to the upstream project from this fork: number, title, CI, draft and
+  // conflict status, what it targets, and where it came from. No buttons: merging,
+  // rebasing for review or closing it needs the upstream's own access, so only what the
+  // panel can truly do is offered — open it on the forge.
+  upstreamRow(t, r, terms) {
+    return v_flex().id(`up-${r.iid}`).px(8).py(5).gap(3).rounded(6).cursor_pointer()
+      .hover((s) => s.bg(t.hover))
+      .tooltip("Open its conversation: comments, Close/Reopen, ready or draft")
+      .on_click((_e, cx) => this.openUpstream(r, cx))
+      .child(h_flex().gap(6).items_center()
+        .child(div().flex_none().text_size(11).text_color(t.dim).child(`${terms.reqPrefix}${r.iid}`))
+        .when(Boolean(r.draft), (e) => e.child(chip(t, "Draft")))
+        .child(div().flex_1().min_w(0).truncate().text_size(13).child(r.title ?? ""))
+        .when(Boolean(r.conflicts), (e) => e.child(div().id(`upconf-${r.iid}`).flex_none().px(2).text_size(12).text_color(t.ansi1)
+          .tooltip(`Merge conflicts with ${r.target ?? "target"}`).child("⚠")))
+        .when(Boolean(r.ci && CI[r.ci.status]), (e) => e.child(this.ciBadge(t, r, terms))))
+      .child(h_flex().gap(6).items_center().text_size(11).text_color(t.muted)
+        .child(div().flex_none().text_color(t.dim).child(`→ ${r.target ?? ""}`))
+        .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(r.source ?? ""))
+        .children((r.labels ?? []).slice(0, 3).map((l) => pill(t, l)))
+        .child(div().flex_none().text_size(10).text_color(t.dim).tooltip(`Updated ${agoAt(r.updated_ms)}`).child(ago(r.updated_ms))));
+  }
+
   // A merged request: its CI and deploy, the agents still on it, and Clean up (on hover,
   // like the open rows' buttons): the solid button once it's deployed, else a plain one
   // whose confirm says what isn't done (a merge that never reached CI shouldn't strand its agent).
@@ -415,7 +678,7 @@ export default class ForgeRequests extends View {
         if (on) this.hovered = m.iid; else if (this.hovered === m.iid) this.hovered = null;
         cx.notify();
       })
-      .on_click(() => openUrl(exec, m.url))
+      .on_click((_e, cx) => cx.open_url(m.url))
       .child(h_flex().gap(6).items_center()
         .child(div().flex_none().text_size(11).text_color(t.dim).child(`${terms.reqPrefix}${m.iid}`))
         .child(div().flex_1().min_w(0).truncate().text_size(12.5).text_color(t.muted).child(m.title ?? ""))
@@ -448,11 +711,13 @@ export default class ForgeRequests extends View {
   }
 
   render(_cx) {
+    if (this.up) return this.renderUpstream(); // the upstream dialog
     this.drawn = Date.now();
     const t = theme(), p = props() ?? {};
-    const project = projectOf(p);
+    const followed = this.project();
+    const project = followed ?? projectOf(p);
     const { terms, repo } = project;
-    const usable = Boolean(project.provider && repo);
+    const usable = Boolean(followed && project.provider && repo);
 
     const header = this.chrome.header(t, {
       title: `Open ${terms.request}s`, count: usable ? this.requests.length : null, sub: repo,
@@ -462,11 +727,13 @@ export default class ForgeRequests extends View {
     if (this.chrome.collapsed()) return v_flex().id("requests").size_full().min_h(0).bg(t.background).child(header);
 
     let body;
-    if (!project.provider) {
+    if (!this.pinned && !followed) {
+      body = note(t, this.error ?? "Focus a terminal in a GitLab or GitHub repo.");
+    } else if (!project.provider) {
       body = note(t, `${project.host} isn't a forge this panel supports yet (GitLab, GitHub).`);
     } else if (!repo) {
       body = note(t, "No repo set (props.repo).");
-    } else if (!this.requests.length && !this.merged.length) {
+    } else if (!this.requests.length && !this.merged.length && !this.upstreamRequests().length) {
       body = this.error ? note(t, this.error, { error: true })
         : note(t, this.loading ? "Loading…" : `No open ${terms.requests.toLowerCase()}.`);
     } else {
@@ -540,6 +807,7 @@ export default class ForgeRequests extends View {
 
       // Merged lately: the last day's, and older ones an agent is still on.
       const now = Date.now();
+      const up = this.upstreamRequests();
       const leftoversOfReq = (m) => leftoversOf(m, this.worktrees.list);
       const cleanOwners = (m) => withShared(ownersOfReq(m), byUrl?.[m.url], places);
       const recent = shownMerged(this.merged, cleanOwners, now, leftoversOfReq);
@@ -561,7 +829,7 @@ export default class ForgeRequests extends View {
               if (on) this.hovered = r.iid; else if (this.hovered === r.iid) this.hovered = null;
               cx.notify();
             })
-            .on_click(() => openUrl(exec, r.url))
+            .on_click((_e, cx) => cx.open_url(r.url))
             .child(h_flex().gap(6).items_center()
               .child(div().flex_none().text_size(11).text_color(t.dim).child(`${terms.reqPrefix}${r.iid}`))
               .when(Boolean(r.draft), (e) => e.child(chip(t, "Draft")))
@@ -600,6 +868,15 @@ export default class ForgeRequests extends View {
             .when(Boolean(chips), (e) => e.child(chips))
             .children(agentsOf(r).map((a) => this.agentRow(t, r, a)));
         }))
+        // What I sent upstream from this fork. Listed, never acted on: merge and review
+        // happen on the upstream project, where our buttons would be refused.
+        .when(up.length > 0, (e) => e
+          .child(h_flex().id("upstream-head").gap(4).items_center().px(8).pt(10).pb(2)
+            .text_size(11).text_color(t.dim)
+            .tooltip(`Open ${terms.requests.toLowerCase()} you sent to ${this.upstream.repo} from this fork. Merging and reviewing happen there, so this panel only shows them.`)
+            .child(div().child(`Sent to ${this.upstream.repo}`))
+            .child(div().text_color(t.dim).child(String(up.length))))
+          .children(up.map((r) => this.upstreamRow(t, r, terms))))
         .when(recent.length > 0 || Boolean(this.mergedError), (e) => e
           .child(h_flex().id("merged-head").gap(4).items_center().px(8).pt(10).pb(2).rounded(4).cursor_pointer()
             .text_size(11).text_color(t.dim).hover((s) => s.text_color(t.muted))

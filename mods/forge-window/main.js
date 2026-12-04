@@ -1,11 +1,11 @@
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex, Popover } from "gpui-base";
 import {
-  exec, readTextFile, writeTextFile, appHome, props, theme, focused, spaces, panes, shared, setShared, run, closeOverlay, notify,
+  exec, readTextFile, writeTextFile, appHome, props, theme, focused, spaces, panes, shared, setShared, run, closeOverlay, notify, window,
 } from "herdr";
-import { parseRemote, providerForHost } from "./lib.js";
-import { PANELS, RESOLVE, parseConfig, parseFields, forgeLayout, keptBlocks, otherProjects, projectFrom, withConfig, withTimeout,
-  rememberedProject, panelSelectionKey, selectedPanels, togglePanel, panelLabel } from "./window.js";
+import { parseRemote, providerForHost, runScript } from "./lib.js";
+import { PANELS, RESOLVE, RESOLVE_PS, parseConfig, parseFields, forgeLayout, keptBlocks, otherProjects, projectFrom, withConfig, withTimeout,
+  rememberedProject, panelSelectionKey, selectedPanels, togglePanel, panelLabel, usableProject } from "./window.js";
 import { button, pill } from "./ui.js";
 
 // Forge: ctrl-shift-f (keys.json: "mod.open:forge-window") turns the whole Herdr window into
@@ -59,7 +59,8 @@ function spaceFolder(sp) {
 
 // RESOLVE's fields for a folder ({} outside a repo), and the project they make (projectFrom).
 async function resolveFields(where) {
-  const r = await exec("sh", ["-c", RESOLVE], { cwd: where.cwd, on: where.on });
+  const r = await runScript({ exec }, { sh: RESOLVE, ps: RESOLVE_PS },
+    { cwd: where.cwd, on: where.on, win: (where.on ?? null) == null && typeof window === "function" && window()?.platform === "windows" });
   return parseFields(r.stdout);
 }
 const projectOfFields = (f, on, config) => projectFrom(f, parseRemote(f.url ?? ""), on, providerForHost, config?.forges);
@@ -139,6 +140,37 @@ export default class Forge extends View {
     this.known = new Map();
     cx.spawn(async (cx) => { this.config = await readConfig(); this.configReady = true; cx.notify(); });
     this.scan(cx);
+    // Follow the focused terminal: when the focus moves to another repo, show that
+    // project's Forge. Only a change of focus acts, so a project picked with "Other
+    // project" stays until the focus moves somewhere else, and nothing is looked up
+    // again while the focus stays in the same repo.
+    // The current focus is recorded without acting on it: the first tick isn't a change
+    // of focus (starting the bar must not swap the remembered project for whatever
+    // happens to be focused now, or undo an "Other project" pick).
+    this.focusKey = (() => { const w = focusedFolder(); return w ? `${w.on ?? ""}\t${w.cwd}` : ""; })();
+    this.focusToken = 0;
+    cx.timer.every(2000, (cx) => { if (this.configReady) this.followFocus(cx); });
+  }
+
+  followFocus(cx) {
+    const where = focusedFolder();
+    const key = where ? `${where.on ?? ""}\t${where.cwd}` : "";
+    if (key === this.focusKey) return; // the focus hasn't moved: nothing to do
+    this.focusKey = key;
+    if (!where) return;
+    const token = ++this.focusToken;
+    cx.spawn(async (cx) => {
+      let project;
+      try { project = await resolve(where, this.config); }
+      catch { this.focusKey = null; return; } // this look failed: try again on the next tick
+      if (token !== this.focusToken) return; // the focus moved on while resolving
+      if (!usableProject(project)) return;
+      const cur = state().project;
+      if (usableProject(cur) && cur.provider === project.provider && cur.host === project.host
+        && cur.repo === project.repo && (cur.on ?? null) === (project.on ?? null)) return; // same repo
+      await show(project, this.config);
+      cx.notify();
+    });
   }
 
   // Looks up the repo of each space whose entry is missing, stale (SPACES_EVERY, or

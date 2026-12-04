@@ -76,6 +76,8 @@ class Forge(unittest.TestCase):
             [r"pipelines\?per_page=50", {"out": [
                 {"id": 2, "sha": "sha7", "status": "running", "web_url": "u2", "updated_at": iso(NOW)},
                 {"id": 1, "sha": "sha7", "status": "failed", "web_url": "u1", "updated_at": iso(NOW - 1000)}]}],
+            # The fork probe: not a fork, so no upstream list.
+            [r"projects/acme%2Fshop$", {"out": {}}],
         ])
         out = self.run_forge("requests", *P, 60, 0)
         self.assertIsNone(out["error"])
@@ -89,6 +91,67 @@ class Forge(unittest.TestCase):
         self.assertEqual(len(self.calls()), n, "a fresh answer comes from the cache")
         self.run_forge("requests", *P, 60, 1)
         self.assertGreater(len(self.calls()), n, "force fetches again")
+
+    def test_upstream_lists_my_open_mrs_on_the_project_the_fork_came_from(self):
+        self.routes([
+            [r"projects/acme%2Fshop$", {"out": {"forked_from_project": {"path_with_namespace": "up/shop"}}}],
+            [r" user$", {"out": {"username": "ann"}}],
+            [r"merge_requests\?state=opened&author_username=ann", {"out": [mr(5)]}],
+            [r"pipelines\?per_page=50", {"out": [
+                {"id": 9, "sha": "sha5", "status": "success", "web_url": "u9", "updated_at": iso(NOW)}]}],
+            [r"merge_requests\?state=opened", {"out": []}],
+        ])
+        out = self.run_forge("requests", *P, 60, 0)
+        self.assertIsNone(out["error"])
+        self.assertIsNone(out["upstream_error"])
+        self.assertEqual(out["requests"], [], "the fork's own list: MRs into the fork")
+        self.assertEqual(out["upstream"]["repo"], "up/shop")
+        r, = out["upstream"]["requests"]
+        self.assertEqual((r["iid"], r["source"], r["author"]), (5, "b5", "ann"))
+        self.assertEqual(r["ci"]["id"], 9, "upstream's pipeline for the same commit")
+
+    def test_upstream_is_empty_for_a_repository_that_is_not_a_fork(self):
+        self.routes([
+            [r"projects/acme%2Fshop$", {"out": {"merge_method": "ff"}}],
+            [r"merge_requests\?state=opened", {"out": [mr(7)]}],
+            [r"pipelines", {"out": []}],
+        ])
+        out = self.run_forge("requests", *P, 60, 0)
+        self.assertEqual(out["upstream"], {"repo": None, "requests": []})
+        self.assertFalse(any("user" in c.split()[-1:] for c in self.calls()), "no login lookup without a fork")
+
+    def test_an_upstream_mrs_conversation_and_the_writes_its_author_makes(self):
+        self.routes([
+            [r"projects/acme%2Fshop$", {"out": {"forked_from_project": {"path_with_namespace": "up/shop"}}}],
+            [r"merge_requests/5/notes\?sort=asc", {"out": [
+                {"id": 1, "author": {"username": "ann"}, "body": "opened this", "created_at": iso(NOW - 3 * 86400000), "system": True},
+                {"id": 2, "author": {"username": "bo"}, "body": "looks good", "created_at": iso(NOW - 7200000), "system": False}]}],
+            [r'"body": "thanks"', {"out": {}}],
+            [r'"state_event": "close"', {"out": {}}],
+            [r'"title": "Draft:', {"out": {}}],
+            [r"merge_requests/5", {"out": {
+                "iid": 5, "title": "Add Windows support", "web_url": "https://gitlab.com/up/shop/-/merge_requests/5",
+                "state": "opened", "description": "body text", "author": {"username": "ann"},
+                "target_branch": "main", "source_branch": "b5",
+                "created_at": iso(NOW - 3 * 86400000), "updated_at": iso(NOW - 3600000)}}],
+        ])
+        out = self.run_forge("upstream-show", *P, 5, 0, 1)
+        self.assertIsNone(out["error"])
+        self.assertEqual(out["repo"], "up/shop")
+        self.assertEqual((out["pr"]["iid"], out["pr"]["state"], out["pr"]["draft"]), (5, "opened", False))
+        self.assertEqual([(c["author"], c["system"]) for c in out["comments"]], [("ann", True), ("bo", False)])
+        self.run_forge("upstream-comment", *P, 5, "thanks")
+        self.assertTrue(any('"body": "thanks"' in c for c in self.calls()))
+        self.run_forge("upstream-state", *P, 5, "close")
+        self.assertTrue(any('"state_event": "close"' in c for c in self.calls()))
+        self.run_forge("upstream-ready", *P, 5, "0")
+        self.assertTrue(any('"title": "Draft: Add Windows support"' in c for c in self.calls()))
+
+    def test_upstream_writes_are_refused_for_a_project_that_is_not_a_fork(self):
+        self.routes([[r"projects/acme%2Fshop$", {"out": {"merge_method": "ff"}}]])
+        out = self.run_forge("upstream-comment", *P, 1, "hi")
+        self.assertIn("isn't a fork", out["error"])
+        self.assertFalse(any("up/shop" in c for c in self.calls()), "nothing was written")
 
     def test_merged_requests_carry_their_merge_commits_pipeline(self):
         now = time.time() * 1000

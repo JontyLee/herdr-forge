@@ -17,7 +17,7 @@
 # agents may rely on. Every mod folder carries a copy of this file stamped with its
 # version; edit shared/forge.py and run `npm run sync`.
 
-VERSION = "0.1.6+4f839e38dd0e"
+VERSION = "0.1.6+d8fab6173118"
 
 import bisect, json, os, random, re, sqlite3, subprocess, sys, time, urllib.parse
 from concurrent.futures import ThreadPoolExecutor
@@ -29,10 +29,32 @@ os.umask(0o077)
 
 HOME = os.environ.get("HERDR_FORGE_HOME") or os.path.join(
     os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"), "herdr-forge")
+
+def _windows_path():
+    # Herdr runs a mod's exec with an empty environment on Windows (the system's variables
+    # only): the registry has the user's PATH, where git, gh and glab usually live.
+    if os.name != "nt":
+        return ""
+    try:
+        import winreg
+    except ImportError:
+        return ""
+    def read(root, key):
+        try:
+            with winreg.OpenKey(root, key) as k:
+                # The values are often REG_EXPAND_SZ (%USERPROFILE%, %LOCALAPPDATA%):
+                # expand them, or a PATH entry under the profile stays a dead reference.
+                return winreg.ExpandEnvironmentStrings(winreg.QueryValueEx(k, "Path")[0])
+        except OSError:
+            return ""
+    return os.pathsep.join(p for p in (
+        read(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+        read(winreg.HKEY_CURRENT_USER, "Environment")) if p)
+
 PATH = os.pathsep.join(d for d in [
     os.environ.get("HERDR_FORGE_BIN"),  # tests put a fake glab here
     "/opt/homebrew/bin", "/usr/local/bin", "/home/linuxbrew/.linuxbrew/bin",
-    os.path.expanduser("~/.local/bin"), *os.environ.get("PATH", "").split(os.pathsep),
+    os.path.expanduser("~/.local/bin"), _windows_path(), *os.environ.get("PATH", "").split(os.pathsep),
 ] if d)  # an empty entry would mean the current folder
 ENV = {**os.environ, "PATH": PATH, "NO_COLOR": "1", "GIT_TERMINAL_PROMPT": "0"}
 
@@ -295,7 +317,7 @@ class Cli:
         (gh exits 1 when any part of a query failed, e.g. one inaccessible cross-reference)."""
         self.p.check_backoff()
         try:
-            r = subprocess.run([self.cli, *argv], capture_output=True, text=True, env=ENV, timeout=CLI_TIMEOUT,
+            r = subprocess.run([self.cli, *argv], capture_output=True, encoding="utf-8", errors="replace", env=ENV, timeout=CLI_TIMEOUT,
                                input=stdin, stdin=None if stdin is not None else subprocess.DEVNULL)
         except FileNotFoundError:
             raise NoCli(f"{self.cli} isn't installed on this machine")
@@ -395,6 +417,25 @@ class Cli:
             raise RuntimeError(f"{self.cli} didn't say who is logged in on {self.p.host}")
         return user
 
+    def upstream_requests(self):
+        """{repo, requests}: open requests the logged-in user sent to the project this one
+        forks from (none for a project that isn't a fork). Providers override it."""
+        return {"repo": None, "requests": []}
+
+    _NO_UPSTREAM = "this project isn't a fork: it has no upstream"
+
+    def upstream_show(self, iid):
+        raise RuntimeError(self._NO_UPSTREAM)
+
+    def upstream_comment(self, iid, text):
+        raise RuntimeError(self._NO_UPSTREAM)
+
+    def upstream_state(self, iid, close):
+        raise RuntimeError(self._NO_UPSTREAM)
+
+    def upstream_ready(self, iid, ready):
+        raise RuntimeError(self._NO_UPSTREAM)
+
 
 class GitLab(Cli):
     name = "gitlab"
@@ -409,25 +450,108 @@ class GitLab(Cli):
 
     # -- merge requests --
 
+    def _request(self, m):
+        status = m.get("detailed_merge_status")
+        return {
+            "iid": m["iid"], "title": m["title"], "url": m["web_url"],
+            "draft": bool(m.get("draft") or m.get("work_in_progress")),
+            "auto_merge": bool(m.get("merge_when_pipeline_succeeds")),
+            # Right after a push GitLab says "unchecked"/"checking" and has_conflicts
+            # still holds the old answer.
+            "conflicts": status == "conflict" or (bool(m.get("has_conflicts")) and status not in ("unchecked", "checking")),
+            "source": m.get("source_branch"), "target": m.get("target_branch"), "sha": m.get("sha"),
+            # From someone's fork: its branch isn't in our repo, so nothing may check it
+            # out by name.
+            "fork": m.get("source_project_id") != m.get("target_project_id"),
+            "author": (m.get("author") or {}).get("username"), "labels": m.get("labels") or [],
+            "created_ms": ms(m["created_at"]), "updated_ms": ms(m["updated_at"]),
+        }
+
     def requests(self):
-        out = []
-        for m in self.api(f"{self.project}/merge_requests?state=opened&order_by=updated_at&per_page=50"):
-            status = m.get("detailed_merge_status")
-            out.append({
-                "iid": m["iid"], "title": m["title"], "url": m["web_url"],
-                "draft": bool(m.get("draft") or m.get("work_in_progress")),
-                "auto_merge": bool(m.get("merge_when_pipeline_succeeds")),
-                # Right after a push GitLab says "unchecked"/"checking" and has_conflicts
-                # still holds the old answer.
-                "conflicts": status == "conflict" or (bool(m.get("has_conflicts")) and status not in ("unchecked", "checking")),
-                "source": m.get("source_branch"), "target": m.get("target_branch"), "sha": m.get("sha"),
-                # From someone's fork: its branch isn't in our repo, so nothing may check it
-                # out by name.
-                "fork": m.get("source_project_id") != m.get("target_project_id"),
-                "author": (m.get("author") or {}).get("username"), "labels": m.get("labels") or [],
-                "created_ms": ms(m["created_at"]), "updated_ms": ms(m["updated_at"]),
-            })
-        return out
+        return [self._request(m) for m in
+                self.api(f"{self.project}/merge_requests?state=opened&order_by=updated_at&per_page=50")]
+
+    def _upstream(self):
+        """(API path, "group/project") of the project this one forks from; (None, None)
+        when it isn't a fork."""
+        parent = (self.api(self.project) or {}).get("forked_from_project")
+        if not parent:
+            return None, None
+        path = parent["path_with_namespace"]
+        return "projects/" + urllib.parse.quote(path, safe=""), path
+
+    def _upstream_project(self):
+        up, slug = self._upstream()
+        if not up:
+            raise RuntimeError("this project isn't a fork: it has no upstream")
+        return up, slug
+
+    def upstream_requests(self):
+        """Open MRs the logged-in user opened on the project this one forks from. A fork's
+        own merge_requests list only holds MRs into the fork: what we send upstream lives
+        in the parent's list."""
+        up, slug = self._upstream()
+        if not up:
+            return {"repo": None, "requests": []}
+        me = self.whoami()
+        if not me:
+            return {"repo": slug, "requests": []}
+        out = [self._request(m) for m in self.api(
+            f"{up}/merge_requests?state=opened&author_username={urllib.parse.quote(me, safe='')}"
+            "&order_by=updated_at&per_page=50")]
+        # Their pipelines run in the upstream project (an MR pipeline), like ours here.
+        ci = {}
+        for p in self.api(f"{up}/pipelines?per_page=50"):
+            ci.setdefault(p["sha"], {"id": p["id"], "status": p["status"], "url": p["web_url"], "updated_ms": ms(p["updated_at"])})
+        for r in out:
+            r["ci"] = ci.get(r["sha"])
+        return {"repo": slug, "requests": out}
+
+    # -- an upstream MR's conversation, and the writes its author may make there --
+
+    def upstream_show(self, iid):
+        up, slug = self._upstream_project()
+        mr = self.api(f"{up}/merge_requests/{int(iid)}")
+        notes = self.api(f"{up}/merge_requests/{int(iid)}/notes?sort=asc&per_page=100")
+        comments = [{"id": n.get("id"), "author": (n.get("author") or {}).get("username"),
+                     "body": n.get("body") or "", "created_ms": ms(n["created_at"]),
+                     "kind": "comment", "system": bool(n.get("system"))} for n in notes or []]
+        comments.sort(key=lambda c: c["created_ms"] or 0)
+        title = mr.get("title") or ""
+        return {"repo": slug, "pr": {
+            "iid": mr.get("iid"), "title": title, "url": mr.get("web_url") or "",
+            "state": mr.get("state") or "opened",
+            "draft": bool(re.match(r"(?i)^(draft|wip):", title)),
+            "body": mr.get("description") or "", "author": (mr.get("author") or {}).get("username"),
+            "target": mr.get("target_branch"), "source": mr.get("source_branch"),
+            "created_ms": ms(mr["created_at"]), "updated_ms": ms(mr["updated_at"]),
+        }, "comments": comments}
+
+    def upstream_comment(self, iid, text):
+        up, _ = self._upstream_project()
+        if not (text or "").strip():
+            raise RuntimeError("an empty comment")
+        self.api(f"{up}/merge_requests/{int(iid)}/notes", "POST", body={"body": text})
+        return {"ok": True}
+
+    def upstream_state(self, iid, close):
+        up, _ = self._upstream_project()
+        self.api(f"{up}/merge_requests/{int(iid)}", "PUT", body={"state_event": "close" if close else "reopen"})
+        return {"ok": True}
+
+    def upstream_ready(self, iid, ready):
+        up, _ = self._upstream_project()
+        mr = self.api(f"{up}/merge_requests/{int(iid)}")
+        title = mr.get("title") or ""
+        m = re.match(r"(?i)^(?:draft|wip):\s*", title)
+        # Already in the asked state: nothing to write (and no crash slicing a None match).
+        if ready and not m:
+            return {"ok": True}
+        if not ready and m:
+            return {"ok": True}
+        self.api(f"{up}/merge_requests/{int(iid)}", "PUT",
+                 body={"title": title[m.end():] if ready else f"Draft: {title}"})
+        return {"ok": True}
 
     def request_ci(self):
         """{sha: ci}: the newest pipeline per commit."""
@@ -946,26 +1070,118 @@ class GitHub(Cli):
       headRefName baseRefName headRefOid isCrossRepository author{login} labels(first:30){nodes{name}}
       createdAt updatedAt commits(last:1){nodes{commit{statusCheckRollup{state}}}}}}}}"""
 
+    def _request(self, m):
+        commit = ((m.get("commits") or {}).get("nodes") or [{}])[-1].get("commit") or {}
+        rollup = commit.get("statusCheckRollup")
+        return {
+            "iid": m["number"], "title": m["title"], "url": m["url"], "draft": bool(m.get("isDraft")),
+            "auto_merge": bool(m.get("autoMergeRequest")),
+            # UNKNOWN while GitHub works it out: not a conflict yet.
+            "conflicts": m.get("mergeable") == "CONFLICTING",
+            "source": m.get("headRefName"), "target": m.get("baseRefName"), "sha": m.get("headRefOid"),
+            "fork": bool(m.get("isCrossRepository")),
+            "author": (m.get("author") or {}).get("login"),
+            "labels": [l["name"] for l in (m.get("labels") or {}).get("nodes") or []],
+            "created_ms": ms(m["createdAt"]), "updated_ms": ms(m["updatedAt"]),
+            # The checks come with the PR, so request_ci has nothing to add.
+            "ci": {"id": None, "status": GH_ROLLUP.get(rollup["state"], "pending"), "url": f"{m['url']}/checks",
+                   "updated_ms": ms(m["updatedAt"])} if rollup else None,
+        }
+
     def requests(self):
-        out = []
-        for m in self.repository(self.PR_Q)["pullRequests"]["nodes"]:
-            commit = ((m.get("commits") or {}).get("nodes") or [{}])[-1].get("commit") or {}
-            rollup = commit.get("statusCheckRollup")
-            out.append({
-                "iid": m["number"], "title": m["title"], "url": m["url"], "draft": bool(m.get("isDraft")),
-                "auto_merge": bool(m.get("autoMergeRequest")),
-                # UNKNOWN while GitHub works it out: not a conflict yet.
-                "conflicts": m.get("mergeable") == "CONFLICTING",
-                "source": m.get("headRefName"), "target": m.get("baseRefName"), "sha": m.get("headRefOid"),
-                "fork": bool(m.get("isCrossRepository")),
-                "author": (m.get("author") or {}).get("login"),
-                "labels": [l["name"] for l in (m.get("labels") or {}).get("nodes") or []],
-                "created_ms": ms(m["createdAt"]), "updated_ms": ms(m["updatedAt"]),
-                # The checks come with the PR, so request_ci has nothing to add.
-                "ci": {"id": None, "status": GH_ROLLUP.get(rollup["state"], "pending"), "url": f"{m['url']}/checks",
-                       "updated_ms": ms(m["updatedAt"])} if rollup else None,
-            })
-        return out
+        return [self._request(m) for m in self.repository(self.PR_Q)["pullRequests"]["nodes"]]
+
+    FORK_Q = """query($o:String!,$n:String!){viewer{login} repository(owner:$o,name:$n){
+      isFork parent{owner{login} name}}}"""
+
+    def _upstream(self):
+        """("owner/name", the logged-in login) of the project this one forks from; (None,
+        login) when it isn't a fork."""
+        d = self.gql(self.FORK_Q, self.vars)
+        repo = d.get("repository") or {}
+        parent = repo.get("parent") if repo.get("isFork") else None
+        me = ((d.get("viewer") or {}).get("login")) or ""
+        return (f"{(parent.get('owner') or {}).get('login')}/{parent.get('name')}" if parent else None), me
+
+    def _upstream_repo(self):
+        up, _ = self._upstream()
+        if not up:
+            raise RuntimeError("this project isn't a fork: it has no upstream")
+        return up
+
+    def upstream_requests(self):
+        """Open PRs the logged-in user opened on the repository this one forks from. A
+        fork's own pullRequests list only holds PRs into the fork: what we send upstream
+        lives in the parent's list, under our global login."""
+        up, me = self._upstream()
+        if not up:
+            return {"repo": None, "requests": []}
+        if not me:
+            return {"repo": up, "requests": []}
+        o, n = up.split("/", 1)
+        nodes = self.gql(self.PR_Q, {"o": o, "n": n})["repository"]["pullRequests"]["nodes"]
+        return {"repo": up, "requests": [self._request(m) for m in nodes
+                                         if ((m.get("author") or {}).get("login")) == me]}
+
+    # -- an upstream PR's conversation, and the writes its author may make there --
+
+    UPR_Q = """query($o:String!,$n:String!,$i:Int!){repository(owner:$o,name:$n){pullRequest(number:$i){
+      id number title url state isDraft body author{login} baseRefName headRefName createdAt updatedAt
+      comments(first:100){nodes{id author{login} body createdAt}}
+      reviews(first:50){nodes{author{login} state body submittedAt}}}}}"""
+
+    def upstream_show(self, iid):
+        up = self._upstream_repo()
+        o, n = up.split("/", 1)
+        pr = ((self.gql(self.UPR_Q, {"o": o, "n": n, "i": int(iid)}) or {}).get("repository") or {}).get("pullRequest")
+        if not pr:
+            raise RuntimeError(f"{up}#{iid} not found")
+        comments = [{"id": c.get("id"), "author": (c.get("author") or {}).get("login"),
+                     "body": c.get("body") or "", "created_ms": ms(c["createdAt"]), "kind": "comment"}
+                    for c in (pr.get("comments") or {}).get("nodes") or []]
+        for r in (pr.get("reviews") or {}).get("nodes") or []:
+            state = (r.get("state") or "").lower()
+            body = (r.get("body") or "").strip()
+            # An approval or a review with no text still says what it was.
+            if not body and state == "commented":
+                continue
+            comments.append({"id": None, "author": (r.get("author") or {}).get("login"),
+                             "body": body or state.replace("_", " "), "created_ms": ms(r["submittedAt"]),
+                             "kind": "review", "state": state})
+        comments.sort(key=lambda c: c["created_ms"] or 0)
+        return {"repo": up, "pr": {
+            "iid": pr["number"], "title": pr.get("title") or "", "url": pr.get("url") or "",
+            "state": (pr.get("state") or "open").lower(), "draft": bool(pr.get("isDraft")),
+            "body": pr.get("body") or "", "author": (pr.get("author") or {}).get("login"),
+            "target": pr.get("baseRefName"), "source": pr.get("headRefName"),
+            "created_ms": ms(pr["createdAt"]), "updated_ms": ms(pr["updatedAt"]),
+        }, "comments": comments}
+
+    def upstream_comment(self, iid, text):
+        up = self._upstream_repo()
+        if not (text or "").strip():
+            raise RuntimeError("an empty comment")
+        self.api(f"repos/{up}/issues/{int(iid)}/comments", "POST", body={"body": text})
+        return {"ok": True}
+
+    def upstream_state(self, iid, close):
+        up = self._upstream_repo()
+        self.api(f"repos/{up}/pulls/{int(iid)}", "PATCH", body={"state": "closed" if close else "open"})
+        return {"ok": True}
+
+    def upstream_ready(self, iid, ready):
+        up = self._upstream_repo()
+        o, n = up.split("/", 1)
+        d = self.gql("query($o:String!,$n:String!,$i:Int!){repository(owner:$o,name:$n){pullRequest(number:$i){id}}}",
+                     {"o": o, "n": n, "i": int(iid)})
+        pr = (d.get("repository") or {}).get("pullRequest")
+        if not pr:
+            raise RuntimeError(f"{up}#{iid} not found")
+        # Only these two mutations; a draft can't be a draft twice and GitHub refuses it.
+        mutation = "markPullRequestReadyForReview" if ready else "convertPullRequestToDraft"
+        self.gql(f"mutation($id:ID!){{{mutation}(input:{{pullRequestId:$id}}){{pullRequest{{id isDraft}}}}}}",
+                 {"id": pr["id"]})
+        return {"ok": True}
 
     def request_ci(self):
         return {}
@@ -1681,7 +1897,40 @@ class Project:
         ci = self.cached("request-ci", max_age, self.forge.request_ci, {}, force)[0]
         for r in reqs:
             r["ci"] = ci.get(r["sha"]) or r.get("ci")  # GitHub's comes with the request
-        return {"requests": reqs, "at": at, "error": err}
+        # What we sent upstream from this fork (its own list has only PRs into it). Cached
+        # apart: its failure (no access to the parent, an older cached list) never spoils
+        # the list above, and vice versa.
+        upstream, _, upstream_error = self.cached("upstream", max_age, self.forge.upstream_requests,
+                                                  {"repo": None, "requests": []}, force)
+        return {"requests": reqs, "at": at, "error": err,
+                "upstream": upstream, "upstream_error": upstream_error}
+
+    # -- an upstream request: its conversation, and what its author may do there --
+
+    def upstream_show(self, iid, max_age, force):
+        data, at, err = self.cached(f"upstream-show:{iid}", max_age, lambda: self.forge.upstream_show(iid),
+                                    {"repo": None, "pr": None, "comments": []}, force)
+        return {"repo": data.get("repo"), "pr": data.get("pr"), "at": at, "error": err,
+                "comments": [{**c, "author": one_line(c.get("author")), "body": plain_text(c.get("body"))}
+                             for c in data.get("comments") or []]}
+
+    # The writes a request's author may make on the upstream: comment, close/reopen, ready
+    # or back to draft. Each returns the conversation as it is now.
+    def upstream_write(self, iid, write):
+        write()
+        self.drop(f"upstream-show:{iid}")
+        return self.upstream_show(iid, 0, True)
+
+    def upstream_comment(self, iid, body):
+        return self.upstream_write(iid, lambda: self.forge.upstream_comment(iid, body))
+
+    def upstream_state(self, iid, action):
+        if action not in ("open", "close"):
+            raise RuntimeError(f"bad upstream state {action!r} (open or close)")
+        return self.upstream_write(iid, lambda: self.forge.upstream_state(iid, action == "close"))
+
+    def upstream_ready(self, iid, ready):
+        return self.upstream_write(iid, lambda: self.forge.upstream_ready(iid, ready == "1"))
 
     def order(self, max_age, force, pattern=""):
         """What a merge order needs (docs/contract.md): per open request how far behind and
@@ -2477,7 +2726,7 @@ def end_of_options():
     """["--end-of-options"] where git has it (2.24 and later), else []. Refs are checked
     either way; this is a second lock on the same door."""
     try:
-        out = subprocess.run(["git", "version"], env=ENV, capture_output=True, text=True, timeout=5).stdout
+        out = subprocess.run(["git", "version"], env=ENV, capture_output=True, encoding="utf-8", errors="replace", timeout=5).stdout
     except (OSError, subprocess.SubprocessError):
         return []
     m = re.search(r"(\d+)\.(\d+)", out)
@@ -2508,7 +2757,7 @@ def commits(top, ref, rng, now_ms, tz, force, quick=False):
                            capture_output=True, timeout=CLI_TIMEOUT)
         if log:
             r = subprocess.run(["git", "log", "--since=85 days ago", "--no-merges", "--format=%ct", *eoo, ref or "HEAD"],
-                               cwd=top, env=ENV, capture_output=True, text=True, timeout=CLI_TIMEOUT)
+                               cwd=top, env=ENV, capture_output=True, encoding="utf-8", errors="replace", timeout=CLI_TIMEOUT)
             if r.returncode == 0:
                 times = [int(x) * 1000 for x in r.stdout.split()]
                 at = now
@@ -2590,6 +2839,12 @@ def main(argv):
     force = lambda k: len(a) > k and a[k] == "1"
     handlers = {
         "requests": lambda: p.requests(age(0), force(1)),
+        # The project a fork came from: its conversation for one of my requests, and the
+        # writes a request's author may make there (comment, close/reopen, ready/draft).
+        "upstream-show": lambda: p.upstream_show(int(a[0]), age(1), force(2)),
+        "upstream-comment": lambda: p.upstream_comment(int(a[0]), a[1]),
+        "upstream-state": lambda: p.upstream_state(int(a[0]), a[1]),
+        "upstream-ready": lambda: p.upstream_ready(int(a[0]), a[1]),
         "merge": lambda: p.merge(int(a[0]), a[1] if len(a) > 1 else ""),
         "merged": lambda: p.merged(age(0), force(1)),
         "deployed": lambda: p.deployed(a[0], a[1] if len(a) > 1 else ""),

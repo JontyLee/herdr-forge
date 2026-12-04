@@ -2,7 +2,8 @@
 // the agents, remove the worktrees). Shared like agents.js (docs/contract.md "Sharing code
 // with other packages"); no Herdr imports, Herdr's functions come in as `h`.
 
-import { GIT_LOOK, parseGitLook, ownersOf, withShared, placesOf } from "./agents.js";
+import { GIT_LOOK, GIT_LOOK_PS, parseGitLook, ownersOf, withShared, placesOf } from "./agents.js";
+import { runScript } from "./lib.js";
 
 // What other packages call (docs/contract.md "Sharing code with other packages", provisional):
 // a change to one of these is named in the PR that makes it. Everything else exported here
@@ -180,6 +181,23 @@ git -C "$main" worktree remove -- "$wt" 2>&1 || exit 4
 git -C "$main" branch -D -- "$br" >/dev/null 2>&1 || { echo "removed $wt; couldn't delete branch $br"; exit 5; }
 echo "removed $wt and $br"`;
 
+// The same, for Windows (runScript): the worktree's .git is a file.
+export const CLEAN_WORKTREE_PS = `$wt = $args[0]; $br = $args[1]; $head = $args[2]
+if (-not (Test-Path -LiteralPath (Join-Path $wt '.git') -PathType Leaf)) { "$wt isn't a linked worktree"; exit 3 }
+$cur = git -C $wt branch --show-current 2>$null
+if ($cur -ne $br) { "$wt isn't on $br any more"; exit 3 }
+if (-not $head) { "the merged head commit of $wt is unknown: refusing"; exit 3 }
+$now = git -C $wt rev-parse HEAD 2>$null
+if ($now -ne $head) { "$wt has commits that weren't merged"; exit 3 }
+$main = (git -C $wt worktree list --porcelain 2>$null | Where-Object { $_ -like 'worktree *' } | Select-Object -First 1)
+if (-not $main) { "can't find the main checkout of $wt"; exit 3 }
+$main = $main.Substring(9)
+$out = git -C $main worktree remove -- $wt 2>&1
+if ($LASTEXITCODE -ne 0) { $out; exit 4 }
+$null = git -C $main branch -D -- $br 2>&1
+if ($LASTEXITCODE -ne 0) { "removed $wt; couldn't delete branch $br"; exit 5 }
+"removed $wt and $br"`;
+
 export const emptyPlan = (plan) => !plan.tabs.length && !plan.kills.length && !plan.worktrees.length;
 
 // ---- the flows: what a view calls each tick and from its Clean up button ----
@@ -256,7 +274,8 @@ export function claimChecks(merged, deploy, cs, now = Date.now(), every = DEPLOY
 export async function checkDeploy(m, { check, folder, on = null }, h) {
   if (!folder) return { state: "error", text: "No checkout of the repo found (set props.folder)." };
   try {
-    const r = await h.exec("sh", ["-c", check, "sh", m.merge_sha], { cwd: folder, on });
+    // On Windows a check is a PowerShell snippet; here it's the same text.
+    const r = await runScript(h, { sh: check, ps: check }, { cwd: folder, on, args: [m.merge_sha], win: (on ?? null) == null && Boolean(h.win?.()) });
     const text = `${r.stdout ?? ""}\n${r.stderr ?? ""}`.trim().split("\n")[0] || null;
     return { state: r.code === 0 ? "yes" : r.code === 1 ? "no" : "error", text: text ?? (r.code > 1 ? `exited ${r.code}` : null) };
   } catch (e) {
@@ -299,7 +318,7 @@ export async function planCleanup(m, owners, { project, folder, look, worktrees,
   await listWorktrees(worktrees, { folder, on: project.on }, h);
   for (const o of owners.filter((x) => !x.shared)) {
     try {
-      const r = await h.exec("sh", ["-c", GIT_LOOK], { cwd: o.cwd, on: o.machine });
+      const r = await runScript(h, { sh: GIT_LOOK, ps: GIT_LOOK_PS }, { cwd: o.cwd, on: o.machine, win: (o.machine ?? null) == null && Boolean(h.win?.()) });
       look.git.set(o.key, { ...parseGitLook(r.stdout), at: Date.now() });
     } catch {}
   }
@@ -322,7 +341,7 @@ export async function runCleanup(m, plan, { look, worktrees }, h) {
     if (plan.worktrees.length && (plan.tabs.length || plan.kills.length)) await h.sleep(1000); // let their shells go
     for (const w of plan.worktrees) {
       try {
-        const r = await h.exec("sh", ["-c", CLEAN_WORKTREE, "sh", w.top, w.branch, m.head_sha ?? ""], { on: w.machine });
+        const r = await runScript(h, { sh: CLEAN_WORKTREE, ps: CLEAN_WORKTREE_PS }, { on: w.machine, args: [w.top, w.branch, m.head_sha ?? ""], win: (w.machine ?? null) == null && Boolean(h.win?.()) });
         const text = (r.stdout || r.stderr || "").trim().split("\n").pop();
         (r.code === 0 ? said : failed).push(text || `exited ${r.code}`);
       } catch (e) {

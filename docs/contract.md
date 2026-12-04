@@ -129,7 +129,11 @@ const out = await this.forge(["pipelines", provider, host, repo, maxAge, force ?
 
 | Command | Answer |
 |---|---|
-| `requests P <maxAge> <force>` | `{requests: [Request], at, error}` |
+| `requests P <maxAge> <force>` | `{requests: [Request], at, error, upstream, upstream_error}`: the open requests. `upstream`: `{repo, requests: [Request]}` — the open requests the logged-in user sent to the project this one forks from (their CI included; `repo` null when this project isn't a fork), or null. It's cached apart, so its `upstream_error` never spoils the list, and vice versa |
+| `upstream-show P <iid> <maxAge> <force>` | `{repo, pr: UpstreamRequest | null, comments: [UpstreamComment], at, error}`: one of my upstream requests' conversation. Fails for a project that isn't a fork |
+| `upstream-comment P <iid> <text>` | the same answer, after posting `<text>` as a comment on the upstream request |
+| `upstream-state P <iid> open\|close` | the same answer, after closing or reopening the upstream request (its author may) |
+| `upstream-ready P <iid> 0\|1` | the same answer, after marking the upstream request ready (1) or a draft (0) |
 | `merge P <iid> <sha>` | `{ok, text}` |
 | `order P <maxAge> <force> [pattern]` | `{requests: {iid: Order}, targets: [{ref, folder, files}], at, error}`: for the open requests (the cached list); `targets`: the file names on each target branch in every folder where an open request has a path matching `pattern` |
 | `merged P <maxAge> <force>` | `{merged: [Merged], at, error}`: merged in the last 7 days, newest first |
@@ -235,6 +239,17 @@ Request    {iid, title, url, draft, auto_merge, conflicts, source, target, sha, 
             labels[], created_ms, updated_ms, ci: {id, status, url, updated_ms} | null}
            fork: the source branch is in another project (a fork), so `source` names a
            branch that isn't in this repo
+Upstream   {repo: "owner/name" | null, requests: [Request]}
+           repo: the project this one forks from; null when it isn't a fork. requests: the
+           open ones the logged-in user sent there, in Request shape (their `fork` is true:
+           the branch is in our fork, not upstream). Read-only: the panel lists them and
+           offers no merge/rebase buttons, which the upstream would refuse
+UpstreamRequest {iid, title, url, state, draft, body, author, target, source,
+                 created_ms, updated_ms}
+           state: GitHub "open"/"closed", GitLab "opened"/"closed"/"merged"
+UpstreamComment {id, author, body, created_ms, kind, state?, system?}
+           kind: "comment" (the conversation) or "review" (GitHub only; state is
+           approved / changes_requested / commented); system: GitLab's own event notes
 Order      {sha, behind, rebase, files[]}   behind: commits the target gained since the branch
            point (null if unknown); rebase: it can't merge until rebased (GitLab need_rebase,
            or behind on a fast-forward / semi-linear project; GitHub BEHIND); files: paths it

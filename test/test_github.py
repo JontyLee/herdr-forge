@@ -99,10 +99,13 @@ class GitHub(unittest.TestCase):
     # -- pull requests --
 
     def test_pull_requests_carry_their_checks(self):
-        self.routes([[r"pullRequests\(states:OPEN", repo(pullRequests=conn([
-            pr(7), pr(8, rollup="FAILURE", mergeable="CONFLICTING", isDraft=True, isCrossRepository=True,
-                      autoMergeRequest={"enabledAt": iso(NOW)}),
-            pr(9, rollup=None)]))]])
+        self.routes([
+            [r"viewer\{login\}", {"out": {"data": {"viewer": {"login": "ann"},
+                                                   "repository": {"isFork": False, "parent": None}}}}],
+            [r"pullRequests\(states:OPEN", repo(pullRequests=conn([
+                pr(7), pr(8, rollup="FAILURE", mergeable="CONFLICTING", isDraft=True, isCrossRepository=True,
+                          autoMergeRequest={"enabledAt": iso(NOW)}),
+                pr(9, rollup=None)]))]])
         out = self.run_forge("requests", *P, 60, 0)
         self.assertIsNone(out["error"])
         a, b, c = out["requests"]
@@ -111,7 +114,66 @@ class GitHub(unittest.TestCase):
         self.assertTrue(b["conflicts"] and b["draft"] and b["fork"] and b["auto_merge"])
         self.assertEqual(b["ci"]["status"], "failed")
         self.assertIsNone(c["ci"], "no checks at all")
-        self.assertEqual(len(self.calls()), 1, "one call: the checks come with the PRs")
+        self.assertEqual(out["upstream"], {"repo": None, "requests": []}, "not a fork: no upstream list")
+        self.assertEqual(len(self.calls()), 2, "the PRs and the fork probe; the checks come with the PRs")
+
+    def test_upstream_lists_my_open_prs_on_the_project_the_fork_came_from(self):
+        self.routes([
+            [r"viewer\{login\}", {"out": {"data": {"viewer": {"login": "ann"}, "repository": {
+                "isFork": True, "parent": {"owner": {"login": "up"}, "name": "proj"}}}}}],
+            # The local list (our fork): PRs into the fork, none ours.
+            [r"pullRequests\(states:OPEN.*-f o=acme -f n=shop$", repo(pullRequests=conn([]))],
+            # The parent's list: ours (ann) and someone else's.
+            [r"pullRequests\(states:OPEN", {"out": {"data": {"repository": {"pullRequests": {"nodes": [
+                pr(5), pr(6, author={"login": "bo"})]}}}}}],
+        ])
+        out = self.run_forge("requests", *P, 60, 0)
+        self.assertIsNone(out["error"])
+        self.assertIsNone(out["upstream_error"])
+        self.assertEqual(out["upstream"]["repo"], "up/proj")
+        r, = out["upstream"]["requests"]
+        self.assertEqual((r["iid"], r["source"], r["author"]), (5, "b5", "ann"))
+        self.assertEqual(r["ci"]["status"], "success", "the check rollup comes with the PR")
+
+    def test_an_upstream_prs_conversation_and_the_writes_its_author_makes(self):
+        fork = {"out": {"data": {"viewer": {"login": "ann"}, "repository": {
+            "isFork": True, "parent": {"owner": {"login": "up"}, "name": "proj"}}}}}
+        prq = {"out": {"data": {"repository": {"pullRequest": {
+            "id": "PR_id", "number": 34, "title": "Add Windows support", "url": "https://github.com/up/proj/pull/34",
+            "state": "OPEN", "isDraft": False, "body": "body text", "author": {"login": "ann"},
+            "baseRefName": "main", "headRefName": "fix/win", "createdAt": iso(NOW - 3 * DAY), "updatedAt": iso(NOW - 3600000),
+            "comments": {"nodes": [{"id": "C1", "author": {"login": "bo"}, "body": "looks good", "createdAt": iso(NOW - 7200000)}]},
+            "reviews": {"nodes": [{"author": {"login": "sean"}, "state": "CHANGES_REQUESTED", "body": "fix it",
+                                   "submittedAt": iso(NOW - 3600000)}]}}}}}}
+        self.routes([
+            [r"viewer\{login\}", fork],
+            [r"pullRequest\(number:\$i\)\{", prq],
+            [r"repos/up/proj/issues/34/comments", {"out": {"id": 1}}],
+            [r"repos/up/proj/pulls/34", {"out": {}}],
+            [r"markPullRequestReadyForReview", {"out": {"data": {"markPullRequestReadyForReview": {"pullRequest": {"id": "PR_id"}}}}}],
+            [r"convertPullRequestToDraft", {"out": {"data": {"convertPullRequestToDraft": {"pullRequest": {"id": "PR_id"}}}}}],
+        ])
+        out = self.run_forge("upstream-show", *P, 34, 0, 1)
+        self.assertIsNone(out["error"])
+        self.assertEqual(out["repo"], "up/proj")
+        self.assertEqual((out["pr"]["iid"], out["pr"]["state"], out["pr"]["target"]), (34, "open", "main"))
+        self.assertEqual([(c["author"], c["kind"]) for c in out["comments"]], [("bo", "comment"), ("sean", "review")])
+        self.assertEqual(out["comments"][1]["state"], "changes_requested")
+        self.run_forge("upstream-comment", *P, 34, "thanks")
+        self.assertTrue(any("repos/up/proj/issues/34/comments" in c and "thanks" in c for c in self.calls()))
+        self.run_forge("upstream-state", *P, 34, "close")
+        self.assertTrue(any("repos/up/proj/pulls/34" in c and '"state": "closed"' in c for c in self.calls()))
+        self.run_forge("upstream-ready", *P, 34, "1")
+        self.assertTrue(any("markPullRequestReadyForReview" in c for c in self.calls()))
+        self.run_forge("upstream-ready", *P, 34, "0")
+        self.assertTrue(any("convertPullRequestToDraft" in c for c in self.calls()))
+
+    def test_upstream_writes_are_refused_for_a_repository_that_is_not_a_fork(self):
+        self.routes([[r"viewer\{login\}", {"out": {"data": {"viewer": {"login": "ann"},
+                                                   "repository": {"isFork": False, "parent": None}}}}]])
+        out = self.run_forge("upstream-comment", *P, 1, "hi")
+        self.assertIn("isn't a fork", out["error"])
+        self.assertEqual([], [c for c in self.calls() if "up/proj" in c], "nothing was written")
 
     def test_merged_pull_requests_carry_their_merge_commits_checks(self):
         now = time.time() * 1000

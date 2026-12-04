@@ -38,7 +38,10 @@ are retained when you add a panel back. ↑/↓ and Enter/Space work in the Pane
 ![Open merge requests, milestones with their progress, and the pipelines list](docs/requests-ci.png)
 
 - **Merge requests:** each open MR with its draft, auto-merge, conflict and pipeline status. Hover one
-  for its buttons (below).
+  for its buttons (below). On a fork, a **Sent to `<upstream>`** section lists the open MRs/PRs you
+  opened on the project it forks from. Click one for its conversation — description, comments and
+  reviews — with a comment box, Close/Reopen and ready/draft: the writes a request's author may make
+  on the upstream. Merging and reviewing still happen there.
 - **Pipelines:** the last 20. Click one for its jobs by stage; hover for Retry, Cancel and ↗.
 - **Runners:** the project's own runners, what each is running, and queued jobs, flagged red when no
   online runner has their tags. On GitLab, hover a runner to pause or resume it.
@@ -153,7 +156,7 @@ confirm says what hasn't happened yet (say, the pipeline failed on the merge com
 
 **Deploy check.** Forge can't know how your project deploys, so by default "done" means the merge
 commit's pipeline passed. To wait for the real deploy, give the merge requests panel a `deploy`
-prop. `check` is a shell snippet run in the project's checkout (`folder`), on the forge machine
+prop. `check` is a shell snippet (a PowerShell snippet on Windows) run in the project's checkout (`folder`), on the forge machine
 (`on`), with the merge commit as `$1`. Exit 0 means deployed and 1 means not yet; anything else
 means the check failed. Its first line of output shows in the tooltip. It runs about once a
 minute, only after CI passes, and stops once it says yes. For example, with Flux image
@@ -254,7 +257,7 @@ The panels work the same way; a few things follow from how GitHub works:
 
 ## Install
 
-You need `python3` and the forge's CLI logged in on the machine the panels should talk to the forge
+You need `python3` (or `python` on Windows) and the forge's CLI logged in on the machine the panels should talk to the forge
 from (this computer, or another Herdr machine): `glab auth login` for GitLab, `gh auth login` for
 GitHub.
 
@@ -341,8 +344,9 @@ you've cloned, give the tab bar a button that runs `run("mod.open", { name: "for
 - **Agents:** buttons marked ✦ start agents with prompts that include issue and MR text. Anyone who can open
   an issue or MR wrote that text. The built-in prompts tell the agent to treat it as data and to ask
   before merging. Review your own prompts the same way.
-- **Programs:** `python3` and `glab` or `gh` on the machine with your forge login, `git` in your checkouts
-  (commit counts, and a worktree for ✦ Get merged and ✦ Fix conflicts), `xdg-open` or `open` for links.
+- **Programs:** `python3` (or `python` on Windows) and `glab` or `gh` on the machine with your forge login, `git` in your checkouts
+  (commit counts, and a worktree for ✦ Get merged and ✦ Fix conflicts), and PowerShell on Windows for worktrees.
+  Links open through Herdr itself (`cx.open_url`), so nothing else is needed for them.
 - **Files**, on each machine the panels talk to the forge from, readable only by you:
   - `~/.local/share/herdr-forge/` (or `$HERDR_FORGE_HOME`): the panels' helper script and one SQLite
     database per project caching what they show, including issue text and comments.
