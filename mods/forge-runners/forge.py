@@ -17,7 +17,7 @@
 # agents may rely on. Every mod folder carries a copy of this file stamped with its
 # version; edit shared/forge.py and run `npm run sync`.
 
-VERSION = "0.1.6+a89ab4e9c6c3"
+VERSION = "0.1.6+7c786d466a67"
 
 import bisect, json, os, random, re, sqlite3, subprocess, sys, time, urllib.parse
 from concurrent.futures import ThreadPoolExecutor
@@ -42,7 +42,9 @@ def _windows_path():
     def read(root, key):
         try:
             with winreg.OpenKey(root, key) as k:
-                return winreg.QueryValueEx(k, "Path")[0]
+                # The values are often REG_EXPAND_SZ (%USERPROFILE%, %LOCALAPPDATA%):
+                # expand them, or a PATH entry under the profile stays a dead reference.
+                return winreg.ExpandEnvironmentStrings(winreg.QueryValueEx(k, "Path")[0])
         except OSError:
             return ""
     return os.pathsep.join(p for p in (

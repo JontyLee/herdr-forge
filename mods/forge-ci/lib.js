@@ -88,7 +88,11 @@ export const parseFields = (stdout) => Object.fromEntries(String(stdout ?? "").s
 // ---- running forge.py ----
 
 // macOS, Linux and Windows: the script goes over as one argument, packed (packScript).
-const PYTHONS = ["python3", "python", "/usr/bin/python3", "/opt/homebrew/bin/python3", "/usr/local/bin/python3"];
+// `python` last: on a machine with python2 there (and no python3 on exec's PATH) it
+// answers "Unknown option: -I" with exit 2 — not one of the skip codes — and would be
+// cached as that machine's python. The absolute paths follow; `python` is only for a
+// Windows where a python.org install names it that and nothing else.
+const PYTHONS = ["python3", "/usr/bin/python3", "/opt/homebrew/bin/python3", "/usr/local/bin/python3", "python"];
 // The same folder forge.py uses: $HERDR_FORGE_HOME, else $XDG_DATA_HOME/herdr-forge.
 const DIR = `d=os.environ.get("HERDR_FORGE_HOME") or os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"),"herdr-forge")`;
 
@@ -173,6 +177,17 @@ export function versionOf(text) {
   return /^VERSION = "([^"]+)"/m.exec(text ?? "")?.[1] ?? "dev";
 }
 
+// Where one install's pack is written on the machine it runs on, and that install only:
+// a temp name asked of Python there (tempfile). `appHome` is this window's machine's, but
+// forge.py runs on `on` — that machine may not even have this folder — and two installs
+// at once must not write the same file. The answer is the temp path, printed as JSON.
+const TMP = `import os,tempfile
+t=tempfile.NamedTemporaryFile(prefix="forge-",suffix=".packed",delete=False)
+p=t.name
+t.close()
+os.unlink(p)
+print('{"path": '+json.dumps(p)+'}')`;
+
 function parseOut(r, what) {
   try { return JSON.parse(r.stdout); }
   catch { throw new Error((r.stderr || r.stdout).trim().split("\n").pop() || `${what} exited ${r.code}`); }
@@ -185,10 +200,6 @@ function parseOut(r, what) {
 // An answer with `error` is returned, not thrown: callers keep stale data and show why.
 export function forgeClient(h, scriptPath) {
   let text = null, ver = null, packed = null; // packed only when an install needs it
-  // The pack goes beside the mods folder, not inside it: Herdr reloads a mod whose folder
-  // changes, which would cut an install short and start it again.
-  const modsAt = scriptPath.lastIndexOf("/mods/");
-  const packPath = `${modsAt > 0 ? scriptPath.slice(0, modsAt) : scriptPath}.forge-${Math.random().toString(36).slice(2)}.packed`;
   const bins = new Map(); // machine -> the python that started there
   async function py(args, on) {
     const known = bins.get(on);
@@ -208,6 +219,24 @@ export function forgeClient(h, scriptPath) {
     }
     throw last ?? new Error("python3 not found");
   }
+  // The pack, written to a file on `on` in CHUNK_SIZE pieces (Windows caps the whole
+  // command line well below the pack of forge.py). A piece failing fails the install:
+  // a silent gap would surface only as a zlib error, long after the cause.
+  async function packFile(on) {
+    const where = parseOut(await py(["-I", "-c", `import json\n${TMP}`], on), "python3");
+    if (!where?.path) throw new Error("couldn't name a temp file for the pack");
+    const file = where.path;
+    try {
+      for (let i = 0; i < packed.length; i += CHUNK_SIZE) {
+        const r = await py(["-I", "-c", CHUNK, file, i ? "ab" : "wb", packed.slice(i, i + CHUNK_SIZE)], on);
+        if (r.code !== 0) throw new Error((r.stderr || `python3 exited ${r.code}`).trim());
+      }
+      return parseOut(await py(["-I", "-c", INSTALL_FILE, ver, file], on), "python3");
+    } finally {
+      try { await py(["-I", "-c", `import os,sys
+os.remove(sys.argv[1])`, file], on); } catch {}
+    }
+  }
   return async function forge(args, { on = null } = {}) {
     if (text == null) {
       text = await h.readTextFile(scriptPath);
@@ -219,22 +248,10 @@ export function forgeClient(h, scriptPath) {
       if (!out?.install) return out;
       packed ??= packScript(text);
       // Windows caps the whole command line (both args and program) well below the pack of
-      // forge.py, so a long one goes to a file beside the script, written in python pieces.
-      let done;
-      if (packed.length > 20000) {
-        const file = packPath;
-        try {
-          for (let i = 0; i < packed.length; i += CHUNK_SIZE) {
-            await py(["-I", "-c", CHUNK, file, i ? "ab" : "wb", packed.slice(i, i + CHUNK_SIZE)], on);
-          }
-          done = parseOut(await py(["-I", "-c", INSTALL_FILE, ver, file], on), "python3");
-        } finally {
-         	try { await py(["-I", "-c", `import os,sys
-os.remove(sys.argv[1])`, file], on); } catch {}
-        }
-      } else {
-        done = parseOut(await py(["-I", "-c", INSTALL, ver, packed], on), "python3");
-      }
+      // forge.py, so a long one goes to a file on the machine that runs it, in pieces.
+      const done = packed.length > 20000
+        ? await packFile(on)
+        : parseOut(await py(["-I", "-c", INSTALL, ver, packed], on), "python3");
       if (!done?.ok) throw new Error(done?.error ?? "couldn't install forge.py");
     }
     throw new Error("couldn't install forge.py");
@@ -368,10 +385,20 @@ export function tzArg(now = Date.now(), days = 30) {
 
 export function openUrl(exec, url) {
   if (!/^https?:\/\//.test(url ?? "")) return;
-  // Windows has neither xdg-open nor open: pwsh opens the default browser there.
+  // Windows has neither xdg-open nor open: PowerShell opens the default browser there.
   const viaPs = () => exec("pwsh", ["-NoProfile", "-NonInteractive", "-Command",
-    "Start-Process -FilePath '" + String(url).replace(/'/g, "''") + "'"]).catch(() => {});
-  exec("xdg-open", [url]).catch(() => exec("open", [url]).catch(viaPs));
+    "Start-Process -FilePath '" + String(url).replace(/'/g, "''") + "'"])
+    .catch(() => exec("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
+      "Start-Process -FilePath '" + String(url).replace(/'/g, "''") + "'"]).catch(() => {}));
+  // A missing command on Windows resolves (instead of throwing) with 9009, and a shell
+  // answers 127: those are misses too, so the next opener gets its turn.
+  const miss = (r) => r && (r.code === 9009 || r.code === 127) && !String(r.stdout ?? "").trim();
+  const tryOpen = async (bin) => {
+    const r = await exec(bin, [url]).catch(() => null);
+    if (miss(r)) throw new Error(`${bin} isn't installed`);
+    return r;
+  };
+  tryOpen("xdg-open").catch(() => tryOpen("open").catch(viaPs));
 }
 
 // ---- running a shell snippet on a machine ----
@@ -409,7 +436,16 @@ const PS_BOOT = "try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch
 async function psRun(h, script, { on, cwd, args }) {
   const quoted = args.map((a) => "'" + a.replace(/'/g, "''") + "'");
   const cmd = (quoted.length ? "$args = @(" + quoted.join(", ") + "); " : "") + script;
-  const r = await h.exec("pwsh", ["-NoProfile", "-NonInteractive", "-Command", PS_BOOT + cmd], { cwd, on });
+  const run = (bin) => h.exec(bin, ["-NoProfile", "-NonInteractive", "-Command", PS_BOOT + cmd], { cwd, on });
+  // pwsh is PowerShell 7; stock Windows ships only powershell.exe (5.1), so try it next.
+  let r;
+  try { r = await run("pwsh"); }
+  catch (e) {
+    const away = (c) => String(e?.message ?? e) + (c ? ` (${c})` : "");
+    const miss = (m, c) => /not found|no such file|ENOENT|cannot find/i.test(m) || c === 9009 || c === 127;
+    if (!miss(away(r?.code), r?.code)) throw e; // pwsh ran but the snippet failed: not a fallback case
+    r = await run("powershell.exe");
+  }
   const lf = (s) => String(s ?? "").replace(/\r\n/g, "\n");
   return { ...r, stdout: lf(r.stdout), stderr: lf(r.stderr) };
 }

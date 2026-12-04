@@ -42,7 +42,9 @@ def _windows_path():
     def read(root, key):
         try:
             with winreg.OpenKey(root, key) as k:
-                return winreg.QueryValueEx(k, "Path")[0]
+                # The values are often REG_EXPAND_SZ (%USERPROFILE%, %LOCALAPPDATA%):
+                # expand them, or a PATH entry under the profile stays a dead reference.
+                return winreg.ExpandEnvironmentStrings(winreg.QueryValueEx(k, "Path")[0])
         except OSError:
             return ""
     return os.pathsep.join(p for p in (

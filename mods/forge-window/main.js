@@ -144,7 +144,10 @@ export default class Forge extends View {
     // project's Forge. Only a change of focus acts, so a project picked with "Other
     // project" stays until the focus moves somewhere else, and nothing is looked up
     // again while the focus stays in the same repo.
-    this.focusKey = null;
+    // The current focus is recorded without acting on it: the first tick isn't a change
+    // of focus (starting the bar must not swap the remembered project for whatever
+    // happens to be focused now, or undo an "Other project" pick).
+    this.focusKey = (() => { const w = focusedFolder(); return w ? `${w.on ?? ""}\t${w.cwd}` : ""; })();
     this.focusToken = 0;
     cx.timer.every(2000, (cx) => { if (this.configReady) this.followFocus(cx); });
   }
@@ -158,7 +161,8 @@ export default class Forge extends View {
     const token = ++this.focusToken;
     cx.spawn(async (cx) => {
       let project;
-      try { project = await resolve(where, this.config); } catch { return; }
+      try { project = await resolve(where, this.config); }
+      catch { this.focusKey = null; return; } // this look failed: try again on the next tick
       if (token !== this.focusToken) return; // the focus moved on while resolving
       if (!usableProject(project)) return;
       const cur = state().project;

@@ -127,7 +127,9 @@ export default class ForgeRequests extends View {
     }
     const token = ++this.focusToken;
     cx.spawn(async (cx) => {
-      const found = await projectOfPlace(where, await readForges()).catch(() => null);
+      let found;
+      try { found = await projectOfPlace(where, await readForges()); }
+      catch { this.placeKey = null; return; } // this look failed: try again on the next tick
       if (token !== this.focusToken) return; // the focus moved on while resolving
       if (sameRepo(found, this.follow)) return; // the same repo: nothing to do
       this.follow = found;
@@ -142,9 +144,13 @@ export default class ForgeRequests extends View {
   // The project this panel shows: props.repo pins it; without one it follows the focus.
   project() { return this.pinned ? projectOf(props() ?? {}) : this.follow; }
 
-  // The checkout it works in: props.folder when pinned, else the focused folder.
+  // The checkout it works in: props.folder when pinned, else the focused folder. The
+  // follow case takes it from the resolved project, not this.place: while a new folder's
+  // project is still being resolved, this.place is already the new folder but this.follow
+  // (the rows on screen, their merge shas) is the old project's — a deploy check now
+  // would run the old project's check in the new folder.
   folderFor(project) {
-    return this.pinned ? checkoutOf((props() ?? {}).folder, spaces(), project.on, project.repo) : (this.place?.cwd ?? null);
+    return this.pinned ? checkoutOf((props() ?? {}).folder, spaces(), project.on, project.repo) : (project.folder ?? null);
   }
 
   // Where the agents are, from Herdr (cheap; read again on every render).
@@ -293,6 +299,11 @@ export default class ForgeRequests extends View {
       this.again = { maxAge: Math.min(maxAge, this.again?.maxAge ?? maxAge), force: force || Boolean(this.again?.force) };
       return;
     }
+    // Still the project we asked about? While the answer was coming the panel may have
+    // moved on (the focus went to another repo, followFocus cleared the lists): the old
+    // repo's requests under the new repo's header invite a merge of B's repo with A's
+    // iid, so a late answer is dropped.
+    const mine = () => sameRepo(this.project(), project);
     this.loading = true;
     this.asked = Date.now();
     cx.notify();
@@ -300,23 +311,27 @@ export default class ForgeRequests extends View {
       try {
         const out = await this.forge(["requests", provider, host, repo, maxAge, force ? 1 : 0], { on });
         // With an error the requests are the last good ones: show both.
-        if (Array.isArray(out?.requests)) this.requests = out.requests;
-        this.at = out?.at ?? this.at;
-        this.error = out?.error ?? null;
+        if (mine()) {
+          if (Array.isArray(out?.requests)) this.requests = out.requests;
+          this.at = out?.at ?? this.at;
+          this.error = out?.error ?? null;
+        }
       } catch (e) {
-        this.error = message(e);
+        if (mine()) this.error = message(e);
       }
       cx.notify();
       try {
         const out = await this.forge(["merged", provider, host, repo, maxAge, force ? 1 : 0], { on });
-        if (Array.isArray(out?.merged)) {
-          this.merged = out.merged;
-          // Confirmed before (by this window or another): final, no need to check again.
-          seedChecks(this.merged, this.checks);
+        if (mine()) {
+          if (Array.isArray(out?.merged)) {
+            this.merged = out.merged;
+            // Confirmed before (by this window or another): final, no need to check again.
+            seedChecks(this.merged, this.checks);
+          }
+          this.mergedError = out?.error ?? null;
         }
-        this.mergedError = out?.error ?? null;
       } catch (e) {
-        this.mergedError = message(e);
+        if (mine()) this.mergedError = message(e);
       }
       cx.notify();
       // Less often than the list: one call per open request. Errors keep the last answer
@@ -325,7 +340,7 @@ export default class ForgeRequests extends View {
         const age = maxAge < 0 ? -1 : Math.max(maxAge, ORDER_EVERY);
         const pattern = migrationPattern((props() ?? {}).migrations) ?? "";
         const out = await this.forge(["order", provider, host, repo, age, force ? 1 : 0, pattern], { on });
-        if (out?.requests) this.order = out;
+        if (out?.requests && mine()) this.order = out;
       } catch {
       } finally {
         this.loading = false;
@@ -392,7 +407,7 @@ export default class ForgeRequests extends View {
       try {
         if (agent && !folder) throw new Error("No checkout of the repo found (set props.folder).");
         const res = await runAction(a, itemOf(r, project, this.facts.get(r.iid)), { on: project.on, folder },
-          { exec, run, spaces, knownAgents, openOverlay });
+          { exec, run, spaces, knownAgents, openOverlay, win: () => window()?.platform === "windows" });
         if (res?.text) this.notice = { iid: r.iid, text: res.text, error: false };
         this.toast(r, a.label, { text: res?.text || (agent ? "Agent started" : "Done"), error: false });
       } catch (e) {
