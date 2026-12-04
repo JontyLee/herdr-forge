@@ -278,6 +278,37 @@ test("forgeClient's boot and install code runs under real python", async () => {
   writeFileSync(`${home}/unused`, "");
 });
 
+test("forgeClient sends the pack as one argument unless the machine is Windows", async () => {
+  const { execFile } = await import("node:child_process");
+  const { mkdtempSync, readFileSync, existsSync, readdirSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const home = mkdtempSync(`${tmpdir()}/forge-`);
+  const dir = `${home}/.local/share/herdr-forge`;
+  const as = (v) => readFileSync(new URL("../shared/forge.py", import.meta.url), "utf8")
+    .replace(/^VERSION = "[^"]*"/m, `VERSION = "${v}"`);
+  // Real python; `win` overrides what boot reports, so the Windows route runs here too.
+  const run = (win, seen) => (bin, args) => new Promise((resolve, reject) => {
+    seen.push(args);
+    execFile(bin, args, { env: { HOME: home, PATH: process.env.PATH } }, (err, stdout, stderr) => {
+      if (err && err.code === "ENOENT") return reject(err);
+      resolve({ code: err?.code ?? 0, stdout: stdout.replace(/"win": (true|false)/, `"win": ${win}`), stderr });
+    });
+  });
+
+  const posix = [];
+  assert.equal((await forgeClient({ exec: run(false, posix), readTextFile: async () => as("0.3.0+cc") }, "/x")(["version"])).version, "0.3.0+cc");
+  assert.equal(posix.filter((a) => a[2]?.includes("os.replace")).length, 1, "one INSTALL");
+  assert.ok(!posix.some((a) => a[2]?.includes("mkstemp")), "no pack file off Windows");
+
+  const win = [];
+  assert.equal((await forgeClient({ exec: run(true, win), readTextFile: async () => as("0.4.0+dd") }, "/x")(["version"])).version, "0.4.0+dd");
+  const chunks = win.filter((a) => a[2]?.startsWith("import sys\nopen("));
+  assert.ok(chunks.length > 1, "written in pieces");
+  assert.ok(chunks.every((a) => a[3].startsWith(`${dir}/pack-`)), "inside forge.py's private folder, not a shared temp dir");
+  assert.ok(existsSync(`${dir}/forge-0.4.0+dd.py`));
+  assert.deepEqual(readdirSync(dir).filter((f) => f.endsWith(".packed")), [], "the pack file is removed");
+});
+
 test("forge.py stays small enough to send as one argument", async () => {
   const { statSync } = await import("node:fs");
   const { expected } = await import("../scripts/sync.mjs");

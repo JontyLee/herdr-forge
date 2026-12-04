@@ -102,7 +102,7 @@ const boot = (ver) => `import os,sys
 ${DIR}
 p=os.path.join(d,"forge-${ver}.py")
 if not os.path.exists(p):
-    print('{"install": true}'); sys.exit(0)
+    print('{"install": true, "win": %s}' % ("true" if os.name == "nt" else "false")); sys.exit(0)
 try: os.utime(p)
 except OSError: pass
 sys.argv=[p]+sys.argv[1:]
@@ -178,14 +178,19 @@ export function versionOf(text) {
 }
 
 // Where one install's pack is written on the machine it runs on, and that install only:
-// a temp name asked of Python there (tempfile). `appHome` is this window's machine's, but
-// forge.py runs on `on` — that machine may not even have this folder — and two installs
-// at once must not write the same file. The answer is the temp path, printed as JSON.
+// a file made by Python there (mkstemp) inside forge.py's own folder, which is private to
+// its owner (0700), so no other user can swap the pack before INSTALL_FILE runs it.
+// `appHome` is this window's machine's, but forge.py runs on `on`, which may not have that
+// folder, and two installs at once must not write the same file. The file is kept (not
+// unlinked and reopened by name); packFile removes it. The answer is its path, as JSON.
 const TMP = `import os,tempfile
-t=tempfile.NamedTemporaryFile(prefix="forge-",suffix=".packed",delete=False)
-p=t.name
-t.close()
-os.unlink(p)
+os.umask(0o077)
+${DIR}
+os.makedirs(d,mode=0o700,exist_ok=True)
+try: os.chmod(d,0o700)
+except OSError: pass
+fd,p=tempfile.mkstemp(prefix="pack-",suffix=".packed",dir=d)
+os.close(fd)
 print('{"path": '+json.dumps(p)+'}')`;
 
 function parseOut(r, what) {
@@ -248,8 +253,9 @@ os.remove(sys.argv[1])`, file], on); } catch {}
       if (!out?.install) return out;
       packed ??= packScript(text);
       // Windows caps the whole command line (both args and program) well below the pack of
-      // forge.py, so a long one goes to a file on the machine that runs it, in pieces.
-      const done = packed.length > 20000
+      // forge.py, so there it goes to a file on the machine that runs it, in pieces. boot says
+      // which OS that machine is; elsewhere one argument holds it (Linux: 131,072 bytes).
+      const done = out.win && packed.length > 6000
         ? await packFile(on)
         : parseOut(await py(["-I", "-c", INSTALL, ver, packed], on), "python3");
       if (!done?.ok) throw new Error(done?.error ?? "couldn't install forge.py");
