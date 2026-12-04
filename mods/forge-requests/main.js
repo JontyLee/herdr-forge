@@ -1,7 +1,7 @@
 import { View, div, svg, image } from "gpui-kit";
-import { v_flex, h_flex } from "gpui-base";
+import { v_flex, h_flex, TextareaState, Textarea, TextView } from "gpui-base";
 import {
-  exec, readTextFile, appHome, props, theme, shared, agents, terminals, panes, run, spaces, knownAgents, openOverlay, notify, window, focused,
+  exec, readTextFile, appHome, props, theme, shared, agents, terminals, panes, run, spaces, knownAgents, openOverlay, closeOverlay, notify, window, focused,
 } from "herdr";
 import { CI, forgeClient, projectOf, actionList, matches, runAction, describe, actionLabel, fill, ago, agoAt, openUrl,
   parseRemote, providerForHost, runScript, RESOLVE, RESOLVE_PS, parseFields } from "./lib.js";
@@ -68,6 +68,10 @@ async function readForges() {
 
 export default class ForgeRequests extends View {
   init(_props, cx) {
+    // Opened as a dialog for one of my upstream requests (openUpstream): its conversation,
+    // and the writes its author may make there.
+    const up = (props() ?? {}).upstream;
+    if (up?.repo && props()?.iid != null) return this.initUpstream(up, props().iid, cx);
     this.forge = forgeClient({ exec, readTextFile }, `${appHome()}/mods/${MOD}/forge.py`);
     // props.repo pins the panel; without one it follows the focused terminal's repo.
     this.pinned = Boolean((props() ?? {}).repo);
@@ -110,6 +114,123 @@ export default class ForgeRequests extends View {
     });
   }
 
+  // ---- one upstream request, as a dialog ----
+  //
+  // props.upstream = { provider, host, repo, on }: the project our fork came from, where
+  // our PRs live; props.iid: its number. Everything offered here (comment, close/reopen,
+  // ready/draft) is allowed to the request's author on a public upstream; merge isn't.
+
+  initUpstream(up, iid, cx) {
+    this.up = up;
+    this.iid = Number(iid);
+    this.forge = forgeClient({ exec, readTextFile }, `${appHome()}/mods/${MOD}/forge.py`);
+    this.show = null;     // { repo, pr, comments, at, error }
+    this.error = null;
+    this.busy = false;    // a write or reload in flight
+    this.notice = null;
+    this.comment = TextareaState.new({ placeholder: "Comment (posted on the upstream)", rows: 3 });
+    this.load(cx, 0, false);
+  }
+
+  load(cx, maxAge, force) {
+    cx.spawn(async (cx) => {
+      try {
+        const out = await this.forge(["upstream-show", this.up.provider, this.up.host, this.up.repo, this.iid, maxAge, force ? 1 : 0],
+          { on: this.up.on });
+        if (out?.pr || out?.comments) this.show = out;
+        this.error = out?.error ?? null;
+      } catch (e) {
+        this.error = message(e);
+      }
+      cx.notify();
+    });
+  }
+
+  // One write (comment, close/reopen, ready/draft), then the conversation as it is now.
+  upstreamWrite(cmd, cx) {
+    if (this.busy) return;
+    this.busy = true;
+    this.notice = null;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const out = await this.forge(cmd, { on: this.up.on });
+        if (out?.pr || out?.comments) this.show = out;
+        if (out?.error) throw new Error(out.error);
+        if (cmd[0] === "upstream-comment") this.comment.set_value("");
+        this.notice = "Saved";
+      } catch (e) {
+        this.notice = message(e);
+      } finally {
+        this.busy = false;
+        cx.notify();
+      }
+    });
+  }
+
+  renderUpstream() {
+    const t = theme();
+    const p = this.show?.pr;
+    const terms = projectOf({ provider: this.up.provider, host: this.up.host }).terms;
+    const repo = this.show?.repo ?? this.up.repo;
+    const open = p?.state === "open" || p?.state === "opened";
+    const state = open ? "Open" : p?.state === "merged" ? "Merged" : "Closed";
+    const canWrite = Boolean(p) && !this.busy;
+    const btn = (id, label, onClick, opts) => canWrite
+      ? button(t, id, label, onClick, opts)
+      : div().id(id).flex_none().px(8).py(2).rounded(5).bg(t.raised).opacity(0.5).text_size(11.5).text_color(t.dim).child(label);
+    const wcmd = (kind, extra) => [kind, this.up.provider, this.up.host, this.up.repo, this.iid, ...extra];
+    return v_flex().id("upstream-pr").size_full().min_h(0).bg(t.background).text_color(t.foreground)
+      .child(h_flex().gap(8).items_center().px(14).pt(12).pb(6)
+        .child(div().flex_1().min_w(0).truncate().text_size(15).font_semibold()
+          .child(p ? `${terms.reqPrefix}${p.iid} ${p.title}` : `Upstream ${terms.request}`))
+        .child(button(t, "up-open", "↗", () => p && openUrl(exec, p.url), { tooltip: `Open on ${terms.name}` }))
+        .child(button(t, "up-close", "Close", () => closeOverlay(props().overlay), { tooltip: "Close this dialog" })))
+      .when(Boolean(this.error), (e) => e.child(div().px(14).pb(4).text_size(11.5).text_color(t.ansi1).child(this.error)))
+      .when(!p, (e) => e.child(div().px(14).text_size(12).text_color(t.muted).child("Loading…")))
+      .when(Boolean(p), (e) => e
+        .child(h_flex().gap(8).px(14).pb(6).text_size(11).text_color(t.muted).flex_wrap()
+          .child(div().text_color(open ? t.ansi2 : t.ansi5).child(state))
+          .when(p.draft, (e2) => e2.child(div().child("Draft")))
+          .child(div().child(repo))
+          .when(Boolean(p.author), (e2) => e2.child(div().child(`by ${p.author}`)))
+          .when(Boolean(p.target), (e2) => e2.child(div().child(`→ ${p.target}`)))
+          .when(p.updated_ms != null, (e2) => e2.child(div().id("up-updated").tooltip(`Updated ${agoAt(p.updated_ms)}`).child(ago(p.updated_ms)))))
+        .child(h_flex().gap(6).px(14).pb(6).flex_wrap().items_center()
+          .child(btn("up-state", open ? "Close" : "Reopen", (cx) => this.upstreamWrite(wcmd("upstream-state", [open ? "close" : "open"]), cx)))
+          .child(p.draft
+            ? btn("up-ready", "Ready for review", (cx) => this.upstreamWrite(wcmd("upstream-ready", ["1"]), cx),
+              { tooltip: "Marks the request ready on the upstream" })
+            : btn("up-draft", "Convert to draft", (cx) => this.upstreamWrite(wcmd("upstream-ready", ["0"]), cx),
+              { tooltip: "Marks the request as a draft on the upstream" }))
+          .when(Boolean(this.notice), (e2) => e2.child(div().text_size(11.5).text_color(this.notice === "Saved" ? t.muted : t.ansi1).child(this.notice))))
+        .child(v_flex().flex_1().min_h(0).overflow_y_scrollbar().px(14).gap(6)
+          .when(Boolean(p.body), (e2) => e2.child(v_flex().gap(2).p(8).rounded(6).bg(t.raised)
+            .child(div().text_size(11).text_color(t.dim).child(`${p.author ?? ""} opened this`))
+            .child(div().w_full().text_size(12.5).child(TextView.markdown("up-body", p.body)))))
+          .when(!(this.show.comments ?? []).length, (e2) => e2.child(div().text_size(11.5).text_color(t.dim).child("No comments yet.")))
+          .children((this.show.comments ?? []).map((c, k) => v_flex().id(`up-note-${k}`).gap(2).p(8).rounded(6).bg(t.raised)
+            .when(c.kind === "review", (e2) => e2.border_1().border_color(
+              c.state === "approved" ? t.ansi2 : c.state === "changes_requested" ? t.ansi1 : t.border))
+            .child(h_flex().gap(6).text_size(11).text_color(t.dim)
+              .child(div().text_color(c.state === "approved" ? t.ansi2 : c.state === "changes_requested" ? t.ansi1 : t.muted)
+                .child(c.author ?? "someone"))
+              .when(Boolean(c.state), (e2) => e2.child(div().text_color(t.dim).child(c.state.replace(/_/g, " "))))
+              .when(c.system, (e2) => e2.child(div().text_color(t.dim).child("system")))
+              .child(div().text_size(10).tooltip(c.created_ms != null ? `Posted ${agoAt(c.created_ms)}` : "").child(ago(c.created_ms))))
+            .child(div().w_full().text_size(12).when(c.kind === "review" && !String(c.body ?? "").trim(), (e2) => e2.text_color(t.muted))
+              .child(TextView.markdown(`up-note-${k}-body`, c.body ?? ""))))))
+        .child(v_flex().gap(6).px(14).py(10).border_t(1).border_color(t.border)
+          .child(div().id("up-comment-box").rounded(6).border_1().border_color(t.border).p(6).cursor_text()
+            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+            .child(Textarea.new(this.comment).w_full().text_size(12).text_color(t.foreground)))
+          .child(h_flex().justify_end()
+            .child(btn("up-post", "Comment", (cx) => {
+              const body = this.comment.value().trim();
+              if (body) this.upstreamWrite(wcmd("upstream-comment", [body]), cx);
+            }, { tone: "primary", tooltip: "Posts a comment on the upstream request" })))));
+  }
+
   // Without props.repo the panel follows the focused terminal. A new folder is resolved;
   // the same repo again costs nothing: no resolve, no fetch (if the repo hasn't changed
   // there is nothing to do).
@@ -148,6 +269,19 @@ export default class ForgeRequests extends View {
   // Open PRs I sent to this fork's upstream, from the last `requests` answer ([]: none,
   // or this project isn't a fork).
   upstreamRequests() { return this.upstream?.requests ?? []; }
+
+  // Opens one of my upstream requests as a dialog: its description and conversation, a
+  // comment box, Close/Reopen and ready/draft. Everything there is a write its author may
+  // make on the upstream; merge and review buttons aren't offered.
+  openUpstream(r, _cx) {
+    const project = this.project();
+    if (!project) return;
+    try {
+      openOverlay({ mod: MOD, kind: "dialog", width: 680, height: 640,
+        props: { upstream: { provider: project.provider, host: project.host, repo: this.upstream.repo, on: project.on ?? null },
+          iid: r.iid } });
+    } catch { /* no overlay support: the row's link still works */ }
+  }
 
   // The checkout it works in: props.folder when pinned, else the focused folder. The
   // follow case takes it from the resolved project, not this.place: while a new folder's
@@ -509,7 +643,8 @@ export default class ForgeRequests extends View {
   upstreamRow(t, r, terms) {
     return v_flex().id(`up-${r.iid}`).px(8).py(5).gap(3).rounded(6).cursor_pointer()
       .hover((s) => s.bg(t.hover))
-      .on_click(() => openUrl(exec, r.url))
+      .tooltip("Open its conversation: comments, Close/Reopen, ready or draft")
+      .on_click((_e, cx) => this.openUpstream(r, cx))
       .child(h_flex().gap(6).items_center()
         .child(div().flex_none().text_size(11).text_color(t.dim).child(`${terms.reqPrefix}${r.iid}`))
         .when(Boolean(r.draft), (e) => e.child(chip(t, "Draft")))
@@ -572,6 +707,7 @@ export default class ForgeRequests extends View {
   }
 
   render(_cx) {
+    if (this.up) return this.renderUpstream(); // the upstream dialog
     this.drawn = Date.now();
     const t = theme(), p = props() ?? {};
     const followed = this.project();

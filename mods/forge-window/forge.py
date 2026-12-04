@@ -17,7 +17,7 @@
 # agents may rely on. Every mod folder carries a copy of this file stamped with its
 # version; edit shared/forge.py and run `npm run sync`.
 
-VERSION = "0.1.6+77093400844e"
+VERSION = "0.1.6+7567c6e85f26"
 
 import bisect, json, os, random, re, sqlite3, subprocess, sys, time, urllib.parse
 from concurrent.futures import ThreadPoolExecutor
@@ -422,6 +422,20 @@ class Cli:
         forks from (none for a project that isn't a fork). Providers override it."""
         return {"repo": None, "requests": []}
 
+    _NO_UPSTREAM = "this project isn't a fork: it has no upstream"
+
+    def upstream_show(self, iid):
+        raise RuntimeError(self._NO_UPSTREAM)
+
+    def upstream_comment(self, iid, text):
+        raise RuntimeError(self._NO_UPSTREAM)
+
+    def upstream_state(self, iid, close):
+        raise RuntimeError(self._NO_UPSTREAM)
+
+    def upstream_ready(self, iid, ready):
+        raise RuntimeError(self._NO_UPSTREAM)
+
 
 class GitLab(Cli):
     name = "gitlab"
@@ -457,15 +471,31 @@ class GitLab(Cli):
         return [self._request(m) for m in
                 self.api(f"{self.project}/merge_requests?state=opened&order_by=updated_at&per_page=50")]
 
+    def _upstream(self):
+        """(API path, "group/project") of the project this one forks from; (None, None)
+        when it isn't a fork."""
+        parent = (self.api(self.project) or {}).get("forked_from_project")
+        if not parent:
+            return None, None
+        path = parent["path_with_namespace"]
+        return "projects/" + urllib.parse.quote(path, safe=""), path
+
+    def _upstream_project(self):
+        up, slug = self._upstream()
+        if not up:
+            raise RuntimeError("this project isn't a fork: it has no upstream")
+        return up, slug
+
     def upstream_requests(self):
         """Open MRs the logged-in user opened on the project this one forks from. A fork's
         own merge_requests list only holds MRs into the fork: what we send upstream lives
         in the parent's list."""
-        parent = (self.api(self.project) or {}).get("forked_from_project")
-        if not parent:
+        up, slug = self._upstream()
+        if not up:
             return {"repo": None, "requests": []}
-        up = "projects/" + urllib.parse.quote(parent["path_with_namespace"], safe="")
         me = self.whoami()
+        if not me:
+            return {"repo": slug, "requests": []}
         out = [self._request(m) for m in self.api(
             f"{up}/merge_requests?state=opened&author_username={urllib.parse.quote(me, safe='')}"
             "&order_by=updated_at&per_page=50")]
@@ -475,7 +505,53 @@ class GitLab(Cli):
             ci.setdefault(p["sha"], {"id": p["id"], "status": p["status"], "url": p["web_url"], "updated_ms": ms(p["updated_at"])})
         for r in out:
             r["ci"] = ci.get(r["sha"])
-        return {"repo": parent["path_with_namespace"], "requests": out}
+        return {"repo": slug, "requests": out}
+
+    # -- an upstream MR's conversation, and the writes its author may make there --
+
+    def upstream_show(self, iid):
+        up, slug = self._upstream_project()
+        mr = self.api(f"{up}/merge_requests/{int(iid)}")
+        notes = self.api(f"{up}/merge_requests/{int(iid)}/notes?sort=asc&per_page=100")
+        comments = [{"id": n.get("id"), "author": (n.get("author") or {}).get("username"),
+                     "body": n.get("body") or "", "created_ms": ms(n["created_at"]),
+                     "kind": "comment", "system": bool(n.get("system"))} for n in notes or []]
+        comments.sort(key=lambda c: c["created_ms"] or 0)
+        title = mr.get("title") or ""
+        return {"repo": slug, "pr": {
+            "iid": mr.get("iid"), "title": title, "url": mr.get("web_url") or "",
+            "state": mr.get("state") or "opened",
+            "draft": bool(re.match(r"(?i)^(draft|wip):", title)),
+            "body": mr.get("description") or "", "author": (mr.get("author") or {}).get("username"),
+            "target": mr.get("target_branch"), "source": mr.get("source_branch"),
+            "created_ms": ms(mr["created_at"]), "updated_ms": ms(mr["updated_at"]),
+        }, "comments": comments}
+
+    def upstream_comment(self, iid, text):
+        up, _ = self._upstream_project()
+        if not (text or "").strip():
+            raise RuntimeError("an empty comment")
+        self.api(f"{up}/merge_requests/{int(iid)}/notes", "POST", body={"body": text})
+        return {"ok": True}
+
+    def upstream_state(self, iid, close):
+        up, _ = self._upstream_project()
+        self.api(f"{up}/merge_requests/{int(iid)}", "PUT", body={"state_event": "close" if close else "reopen"})
+        return {"ok": True}
+
+    def upstream_ready(self, iid, ready):
+        up, _ = self._upstream_project()
+        mr = self.api(f"{up}/merge_requests/{int(iid)}")
+        title = mr.get("title") or ""
+        m = re.match(r"(?i)^(?:draft|wip):\s*", title)
+        # Already in the asked state: nothing to write (and no crash slicing a None match).
+        if ready and not m:
+            return {"ok": True}
+        if not ready and m:
+            return {"ok": True}
+        self.api(f"{up}/merge_requests/{int(iid)}", "PUT",
+                 body={"title": title[m.end():] if ready else f"Draft: {title}"})
+        return {"ok": True}
 
     def request_ci(self):
         """{sha: ci}: the newest pipeline per commit."""
@@ -1018,22 +1094,94 @@ class GitHub(Cli):
     FORK_Q = """query($o:String!,$n:String!){viewer{login} repository(owner:$o,name:$n){
       isFork parent{owner{login} name}}}"""
 
+    def _upstream(self):
+        """("owner/name", the logged-in login) of the project this one forks from; (None,
+        login) when it isn't a fork."""
+        d = self.gql(self.FORK_Q, self.vars)
+        repo = d.get("repository") or {}
+        parent = repo.get("parent") if repo.get("isFork") else None
+        me = ((d.get("viewer") or {}).get("login")) or ""
+        return (f"{(parent.get('owner') or {}).get('login')}/{parent.get('name')}" if parent else None), me
+
+    def _upstream_repo(self):
+        up, _ = self._upstream()
+        if not up:
+            raise RuntimeError("this project isn't a fork: it has no upstream")
+        return up
+
     def upstream_requests(self):
         """Open PRs the logged-in user opened on the repository this one forks from. A
         fork's own pullRequests list only holds PRs into the fork: what we send upstream
         lives in the parent's list, under our global login."""
-        d = self.gql(self.FORK_Q, self.vars)
-        repo = d.get("repository") or {}
-        parent = repo.get("parent") if repo.get("isFork") else None
-        if not parent:
+        up, me = self._upstream()
+        if not up:
             return {"repo": None, "requests": []}
-        up = f"{(parent.get('owner') or {}).get('login')}/{parent.get('name')}"
-        me = ((d.get("viewer") or {}).get("login")) or ""
         if not me:
             return {"repo": up, "requests": []}
-        nodes = self.gql(self.PR_Q, {"o": parent["owner"]["login"], "n": parent["name"]})["repository"]["pullRequests"]["nodes"]
+        o, n = up.split("/", 1)
+        nodes = self.gql(self.PR_Q, {"o": o, "n": n})["repository"]["pullRequests"]["nodes"]
         return {"repo": up, "requests": [self._request(m) for m in nodes
                                          if ((m.get("author") or {}).get("login")) == me]}
+
+    # -- an upstream PR's conversation, and the writes its author may make there --
+
+    UPR_Q = """query($o:String!,$n:String!,$i:Int!){repository(owner:$o,name:$n){pullRequest(number:$i){
+      id number title url state isDraft body author{login} baseRefName headRefName createdAt updatedAt
+      comments(first:100){nodes{id author{login} body createdAt}}
+      reviews(first:50){nodes{author{login} state body submittedAt}}}}}"""
+
+    def upstream_show(self, iid):
+        up = self._upstream_repo()
+        o, n = up.split("/", 1)
+        pr = ((self.gql(self.UPR_Q, {"o": o, "n": n, "i": int(iid)}) or {}).get("repository") or {}).get("pullRequest")
+        if not pr:
+            raise RuntimeError(f"{up}#{iid} not found")
+        comments = [{"id": c.get("id"), "author": (c.get("author") or {}).get("login"),
+                     "body": c.get("body") or "", "created_ms": ms(c["createdAt"]), "kind": "comment"}
+                    for c in (pr.get("comments") or {}).get("nodes") or []]
+        for r in (pr.get("reviews") or {}).get("nodes") or []:
+            state = (r.get("state") or "").lower()
+            body = (r.get("body") or "").strip()
+            # An approval or a review with no text still says what it was.
+            if not body and state == "commented":
+                continue
+            comments.append({"id": None, "author": (r.get("author") or {}).get("login"),
+                             "body": body or state.replace("_", " "), "created_ms": ms(r["submittedAt"]),
+                             "kind": "review", "state": state})
+        comments.sort(key=lambda c: c["created_ms"] or 0)
+        return {"repo": up, "pr": {
+            "iid": pr["number"], "title": pr.get("title") or "", "url": pr.get("url") or "",
+            "state": (pr.get("state") or "open").lower(), "draft": bool(pr.get("isDraft")),
+            "body": pr.get("body") or "", "author": (pr.get("author") or {}).get("login"),
+            "target": pr.get("baseRefName"), "source": pr.get("headRefName"),
+            "created_ms": ms(pr["createdAt"]), "updated_ms": ms(pr["updatedAt"]),
+        }, "comments": comments}
+
+    def upstream_comment(self, iid, text):
+        up = self._upstream_repo()
+        if not (text or "").strip():
+            raise RuntimeError("an empty comment")
+        self.api(f"repos/{up}/issues/{int(iid)}/comments", "POST", body={"body": text})
+        return {"ok": True}
+
+    def upstream_state(self, iid, close):
+        up = self._upstream_repo()
+        self.api(f"repos/{up}/pulls/{int(iid)}", "PATCH", body={"state": "closed" if close else "open"})
+        return {"ok": True}
+
+    def upstream_ready(self, iid, ready):
+        up = self._upstream_repo()
+        o, n = up.split("/", 1)
+        d = self.gql("query($o:String!,$n:String!,$i:Int!){repository(owner:$o,name:$n){pullRequest(number:$i){id}}}",
+                     {"o": o, "n": n, "i": int(iid)})
+        pr = (d.get("repository") or {}).get("pullRequest")
+        if not pr:
+            raise RuntimeError(f"{up}#{iid} not found")
+        # Only these two mutations; a draft can't be a draft twice and GitHub refuses it.
+        mutation = "markPullRequestReadyForReview" if ready else "convertPullRequestToDraft"
+        self.gql(f"mutation($id:ID!){{{mutation}(input:{{pullRequestId:$id}}){{pullRequest{{id isDraft}}}}}}",
+                 {"id": pr["id"]})
+        return {"ok": True}
 
     def request_ci(self):
         return {}
@@ -1756,6 +1904,33 @@ class Project:
                                                   {"repo": None, "requests": []}, force)
         return {"requests": reqs, "at": at, "error": err,
                 "upstream": upstream, "upstream_error": upstream_error}
+
+    # -- an upstream request: its conversation, and what its author may do there --
+
+    def upstream_show(self, iid, max_age, force):
+        data, at, err = self.cached(f"upstream-show:{iid}", max_age, lambda: self.forge.upstream_show(iid),
+                                    {"repo": None, "pr": None, "comments": []}, force)
+        return {"repo": data.get("repo"), "pr": data.get("pr"), "at": at, "error": err,
+                "comments": [{**c, "author": one_line(c.get("author")), "body": plain_text(c.get("body"))}
+                             for c in data.get("comments") or []]}
+
+    # The writes a request's author may make on the upstream: comment, close/reopen, ready
+    # or back to draft. Each returns the conversation as it is now.
+    def upstream_write(self, iid, write):
+        write()
+        self.drop(f"upstream-show:{iid}")
+        return self.upstream_show(iid, 0, True)
+
+    def upstream_comment(self, iid, body):
+        return self.upstream_write(iid, lambda: self.forge.upstream_comment(iid, body))
+
+    def upstream_state(self, iid, action):
+        if action not in ("open", "close"):
+            raise RuntimeError(f"bad upstream state {action!r} (open or close)")
+        return self.upstream_write(iid, lambda: self.forge.upstream_state(iid, action == "close"))
+
+    def upstream_ready(self, iid, ready):
+        return self.upstream_write(iid, lambda: self.forge.upstream_ready(iid, ready == "1"))
 
     def order(self, max_age, force, pattern=""):
         """What a merge order needs (docs/contract.md): per open request how far behind and
@@ -2664,6 +2839,12 @@ def main(argv):
     force = lambda k: len(a) > k and a[k] == "1"
     handlers = {
         "requests": lambda: p.requests(age(0), force(1)),
+        # The project a fork came from: its conversation for one of my requests, and the
+        # writes a request's author may make there (comment, close/reopen, ready/draft).
+        "upstream-show": lambda: p.upstream_show(int(a[0]), age(1), force(2)),
+        "upstream-comment": lambda: p.upstream_comment(int(a[0]), a[1]),
+        "upstream-state": lambda: p.upstream_state(int(a[0]), a[1]),
+        "upstream-ready": lambda: p.upstream_ready(int(a[0]), a[1]),
         "merge": lambda: p.merge(int(a[0]), a[1] if len(a) > 1 else ""),
         "merged": lambda: p.merged(age(0), force(1)),
         "deployed": lambda: p.deployed(a[0], a[1] if len(a) > 1 else ""),
