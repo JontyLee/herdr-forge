@@ -17,7 +17,7 @@
 # agents may rely on. Every mod folder carries a copy of this file stamped with its
 # version; edit shared/forge.py and run `npm run sync`.
 
-VERSION = "0.1.6+7567c6e85f26"
+VERSION = "0.1.6+d8fab6173118"
 
 import bisect, json, os, random, re, sqlite3, subprocess, sys, time, urllib.parse
 from concurrent.futures import ThreadPoolExecutor
@@ -60,7 +60,7 @@ ENV = {**os.environ, "PATH": PATH, "NO_COLOR": "1", "GIT_TERMINAL_PROMPT": "0"}
 
 # Bump when any answer's shape changes: cached answers of another shape are misses, so
 # mods of different versions on one machine never read each other's shapes.
-SHAPES = 3
+SHAPES = 2
 DAY = 86400000
 KEEP = 85 * DAY                 # velocity history kept
 BUDGET = float(os.environ.get("HERDR_FORGE_BUDGET") or 18)  # seconds of work per call: Herdr stops a program at 30
