@@ -383,6 +383,9 @@ export function tzArg(now = Date.now(), days = 30) {
   return offs.join(",");
 }
 
+// Opens a URL through the platform's own commands. The mods use Herdr's `cx.open_url(url)`
+// instead (it hands the URL to the system opener itself); this stays for callers without a
+// context, where PowerShell 7 or powershell.exe is the Windows fallback.
 export function openUrl(exec, url) {
   if (!/^https?:\/\//.test(url ?? "")) return;
   // Windows has neither xdg-open nor open: PowerShell opens the default browser there.

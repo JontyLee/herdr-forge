@@ -3,7 +3,7 @@ import { v_flex, h_flex, TextareaState, Textarea, TextView } from "gpui-base";
 import {
   exec, readTextFile, appHome, props, theme, shared, agents, terminals, panes, run, spaces, knownAgents, openOverlay, closeOverlay, notify, window, focused,
 } from "herdr";
-import { CI, forgeClient, projectOf, actionList, matches, runAction, describe, actionLabel, fill, ago, agoAt, openUrl,
+import { CI, forgeClient, projectOf, actionList, matches, runAction, describe, actionLabel, fill, ago, agoAt,
   parseRemote, providerForHost, runScript, RESOLVE, RESOLVE_PS, parseFields } from "./lib.js";
 import { Chrome, button, chip, note, pill, staleError } from "./ui.js";
 import { liveAgents, ownersOf, withShared, askTarget, placesOf, lookState, claimLooks, lookAt } from "./agents.js";
@@ -185,7 +185,7 @@ export default class ForgeRequests extends View {
       .child(h_flex().gap(8).items_center().px(14).pt(12).pb(6)
         .child(div().flex_1().min_w(0).truncate().text_size(15).font_semibold()
           .child(p ? `${terms.reqPrefix}${p.iid} ${p.title}` : `Upstream ${terms.request}`))
-        .child(button(t, "up-open", "↗", () => p && openUrl(exec, p.url), { tooltip: `Open on ${terms.name}` }))
+        .child(button(t, "up-open", "↗", (cx) => p && cx.open_url(p.url), { tooltip: `Open on ${terms.name}` }))
         .child(button(t, "up-close", "Close", () => closeOverlay(props().overlay), { tooltip: "Close this dialog" })))
       .when(Boolean(this.error), (e) => e.child(div().px(14).pb(4).text_size(11.5).text_color(t.ansi1).child(this.error)))
       .when(!p, (e) => e.child(div().px(14).text_size(12).text_color(t.muted).child("Loading…")))
@@ -574,7 +574,7 @@ export default class ForgeRequests extends View {
     return div().id(`ci-${r.iid}`).flex_none().px(2).rounded(3).text_size(12).text_color(color).cursor_pointer()
       .hover((s) => s.bg(t.hover))
       .tooltip(`CI ${ci.status.replace(/_/g, " ")}${what}${when}`)
-      .on_click((_e, cx) => { cx.stop_propagation(); openUrl(exec, ci.url); })
+      .on_click((_e, cx) => { cx.stop_propagation(); cx.open_url(ci.url); })
       .child(glyph ?? svg(SPINNER).size(11).text_color(color).spin(900));
   }
 
@@ -678,7 +678,7 @@ export default class ForgeRequests extends View {
         if (on) this.hovered = m.iid; else if (this.hovered === m.iid) this.hovered = null;
         cx.notify();
       })
-      .on_click(() => openUrl(exec, m.url))
+      .on_click((_e, cx) => cx.open_url(m.url))
       .child(h_flex().gap(6).items_center()
         .child(div().flex_none().text_size(11).text_color(t.dim).child(`${terms.reqPrefix}${m.iid}`))
         .child(div().flex_1().min_w(0).truncate().text_size(12.5).text_color(t.muted).child(m.title ?? ""))
@@ -829,7 +829,7 @@ export default class ForgeRequests extends View {
               if (on) this.hovered = r.iid; else if (this.hovered === r.iid) this.hovered = null;
               cx.notify();
             })
-            .on_click(() => openUrl(exec, r.url))
+            .on_click((_e, cx) => cx.open_url(r.url))
             .child(h_flex().gap(6).items_center()
               .child(div().flex_none().text_size(11).text_color(t.dim).child(`${terms.reqPrefix}${r.iid}`))
               .when(Boolean(r.draft), (e) => e.child(chip(t, "Draft")))
