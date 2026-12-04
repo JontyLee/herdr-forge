@@ -91,6 +91,7 @@ export default class ForgeRequests extends View {
     this.look = lookState();  // git: place key -> { branch, remote, head, top, linked, at }
     this.merged = [];         // merged lately (forge.py `merged`), newest first
     this.mergedError = null;
+    this.upstream = null;     // { repo, requests }: PRs I sent to this fork's upstream (read-only)
     this.checks = checkState(); // checks: merge sha -> { state: "yes"|"no"|"error", text, at } from props.deploy
     this.shownMerged = [];    // the merged rows on screen, from the last render
     this.worktrees = worktreeState(); // the checkout's linked worktrees (parseWorktrees)
@@ -121,7 +122,7 @@ export default class ForgeRequests extends View {
     this.place = where;
     if (!where) {
       this.focusToken++;
-      if (this.follow) { this.follow = null; this.requests = []; this.merged = []; this.order = null; this.at = 0; }
+      if (this.follow) { this.follow = null; this.requests = []; this.merged = []; this.upstream = null; this.order = null; this.at = 0; }
       this.error = "Focus a terminal in a GitLab or GitHub repo.";
       return cx.notify();
     }
@@ -133,7 +134,7 @@ export default class ForgeRequests extends View {
       if (token !== this.focusToken) return; // the focus moved on while resolving
       if (sameRepo(found, this.follow)) return; // the same repo: nothing to do
       this.follow = found;
-      this.requests = []; this.merged = []; this.order = null; this.at = 0; this.error = null;
+      this.requests = []; this.merged = []; this.upstream = null; this.order = null; this.at = 0; this.error = null;
       this.asked = 0;
       if (found) this.refresh(cx, -1, false); // its cache at once, then ask when due
       else this.error = "No GitLab or GitHub repo in the focused terminal's folder.";
@@ -143,6 +144,10 @@ export default class ForgeRequests extends View {
 
   // The project this panel shows: props.repo pins it; without one it follows the focus.
   project() { return this.pinned ? projectOf(props() ?? {}) : this.follow; }
+
+  // Open PRs I sent to this fork's upstream, from the last `requests` answer ([]: none,
+  // or this project isn't a fork).
+  upstreamRequests() { return this.upstream?.requests ?? []; }
 
   // The checkout it works in: props.folder when pinned, else the focused folder. The
   // follow case takes it from the resolved project, not this.place: while a new folder's
@@ -313,6 +318,7 @@ export default class ForgeRequests extends View {
         // With an error the requests are the last good ones: show both.
         if (mine()) {
           if (Array.isArray(out?.requests)) this.requests = out.requests;
+          if (out?.upstream !== undefined) this.upstream = out.upstream; // { repo, requests } | null
           this.at = out?.at ?? this.at;
           this.error = out?.error ?? null;
         }
@@ -496,6 +502,28 @@ export default class ForgeRequests extends View {
       .child(icon).child(div().child(label));
   }
 
+  // A request I sent to the upstream project from this fork: number, title, CI, draft and
+  // conflict status, what it targets, and where it came from. No buttons: merging,
+  // rebasing for review or closing it needs the upstream's own access, so only what the
+  // panel can truly do is offered — open it on the forge.
+  upstreamRow(t, r, terms) {
+    return v_flex().id(`up-${r.iid}`).px(8).py(5).gap(3).rounded(6).cursor_pointer()
+      .hover((s) => s.bg(t.hover))
+      .on_click(() => openUrl(exec, r.url))
+      .child(h_flex().gap(6).items_center()
+        .child(div().flex_none().text_size(11).text_color(t.dim).child(`${terms.reqPrefix}${r.iid}`))
+        .when(Boolean(r.draft), (e) => e.child(chip(t, "Draft")))
+        .child(div().flex_1().min_w(0).truncate().text_size(13).child(r.title ?? ""))
+        .when(Boolean(r.conflicts), (e) => e.child(div().id(`upconf-${r.iid}`).flex_none().px(2).text_size(12).text_color(t.ansi1)
+          .tooltip(`Merge conflicts with ${r.target ?? "target"}`).child("⚠")))
+        .when(Boolean(r.ci && CI[r.ci.status]), (e) => e.child(this.ciBadge(t, r, terms))))
+      .child(h_flex().gap(6).items_center().text_size(11).text_color(t.muted)
+        .child(div().flex_none().text_color(t.dim).child(`→ ${r.target ?? ""}`))
+        .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(r.source ?? ""))
+        .children((r.labels ?? []).slice(0, 3).map((l) => pill(t, l)))
+        .child(div().flex_none().text_size(10).text_color(t.dim).tooltip(`Updated ${agoAt(r.updated_ms)}`).child(ago(r.updated_ms))));
+  }
+
   // A merged request: its CI and deploy, the agents still on it, and Clean up (on hover,
   // like the open rows' buttons): the solid button once it's deployed, else a plain one
   // whose confirm says what isn't done (a merge that never reached CI shouldn't strand its agent).
@@ -565,7 +593,7 @@ export default class ForgeRequests extends View {
       body = note(t, `${project.host} isn't a forge this panel supports yet (GitLab, GitHub).`);
     } else if (!repo) {
       body = note(t, "No repo set (props.repo).");
-    } else if (!this.requests.length && !this.merged.length) {
+    } else if (!this.requests.length && !this.merged.length && !this.upstreamRequests().length) {
       body = this.error ? note(t, this.error, { error: true })
         : note(t, this.loading ? "Loading…" : `No open ${terms.requests.toLowerCase()}.`);
     } else {
@@ -639,6 +667,7 @@ export default class ForgeRequests extends View {
 
       // Merged lately: the last day's, and older ones an agent is still on.
       const now = Date.now();
+      const up = this.upstreamRequests();
       const leftoversOfReq = (m) => leftoversOf(m, this.worktrees.list);
       const cleanOwners = (m) => withShared(ownersOfReq(m), byUrl?.[m.url], places);
       const recent = shownMerged(this.merged, cleanOwners, now, leftoversOfReq);
@@ -699,6 +728,15 @@ export default class ForgeRequests extends View {
             .when(Boolean(chips), (e) => e.child(chips))
             .children(agentsOf(r).map((a) => this.agentRow(t, r, a)));
         }))
+        // What I sent upstream from this fork. Listed, never acted on: merge and review
+        // happen on the upstream project, where our buttons would be refused.
+        .when(up.length > 0, (e) => e
+          .child(h_flex().id("upstream-head").gap(4).items_center().px(8).pt(10).pb(2)
+            .text_size(11).text_color(t.dim)
+            .tooltip(`Open ${terms.requests.toLowerCase()} you sent to ${this.upstream.repo} from this fork. Merging and reviewing happen there, so this panel only shows them.`)
+            .child(div().child(`Sent to ${this.upstream.repo}`))
+            .child(div().text_color(t.dim).child(String(up.length))))
+          .children(up.map((r) => this.upstreamRow(t, r, terms))))
         .when(recent.length > 0 || Boolean(this.mergedError), (e) => e
           .child(h_flex().id("merged-head").gap(4).items_center().px(8).pt(10).pb(2).rounded(4).cursor_pointer()
             .text_size(11).text_color(t.dim).hover((s) => s.text_color(t.muted))

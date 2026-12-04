@@ -38,7 +38,9 @@ are retained when you add a panel back. ↑/↓ and Enter/Space work in the Pane
 ![Open merge requests, milestones with their progress, and the pipelines list](docs/requests-ci.png)
 
 - **Merge requests:** each open MR with its draft, auto-merge, conflict and pipeline status. Hover one
-  for its buttons (below).
+  for its buttons (below). On a fork, a **Sent to `<upstream>`** section lists the open MRs/PRs you
+  opened on the project it forks from — their CI and status, read-only (merge and review happen
+  upstream).
 - **Pipelines:** the last 20. Click one for its jobs by stage; hover for Retry, Cancel and ↗.
 - **Runners:** the project's own runners, what each is running, and queued jobs, flagged red when no
   online runner has their tags. On GitLab, hover a runner to pause or resume it.

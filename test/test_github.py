@@ -99,10 +99,13 @@ class GitHub(unittest.TestCase):
     # -- pull requests --
 
     def test_pull_requests_carry_their_checks(self):
-        self.routes([[r"pullRequests\(states:OPEN", repo(pullRequests=conn([
-            pr(7), pr(8, rollup="FAILURE", mergeable="CONFLICTING", isDraft=True, isCrossRepository=True,
-                      autoMergeRequest={"enabledAt": iso(NOW)}),
-            pr(9, rollup=None)]))]])
+        self.routes([
+            [r"viewer\{login\}", {"out": {"data": {"viewer": {"login": "ann"},
+                                                   "repository": {"isFork": False, "parent": None}}}}],
+            [r"pullRequests\(states:OPEN", repo(pullRequests=conn([
+                pr(7), pr(8, rollup="FAILURE", mergeable="CONFLICTING", isDraft=True, isCrossRepository=True,
+                          autoMergeRequest={"enabledAt": iso(NOW)}),
+                pr(9, rollup=None)]))]])
         out = self.run_forge("requests", *P, 60, 0)
         self.assertIsNone(out["error"])
         a, b, c = out["requests"]
@@ -111,7 +114,26 @@ class GitHub(unittest.TestCase):
         self.assertTrue(b["conflicts"] and b["draft"] and b["fork"] and b["auto_merge"])
         self.assertEqual(b["ci"]["status"], "failed")
         self.assertIsNone(c["ci"], "no checks at all")
-        self.assertEqual(len(self.calls()), 1, "one call: the checks come with the PRs")
+        self.assertEqual(out["upstream"], {"repo": None, "requests": []}, "not a fork: no upstream list")
+        self.assertEqual(len(self.calls()), 2, "the PRs and the fork probe; the checks come with the PRs")
+
+    def test_upstream_lists_my_open_prs_on_the_project_the_fork_came_from(self):
+        self.routes([
+            [r"viewer\{login\}", {"out": {"data": {"viewer": {"login": "ann"}, "repository": {
+                "isFork": True, "parent": {"owner": {"login": "up"}, "name": "proj"}}}}}],
+            # The local list (our fork): PRs into the fork, none ours.
+            [r"pullRequests\(states:OPEN.*-f o=acme -f n=shop$", repo(pullRequests=conn([]))],
+            # The parent's list: ours (ann) and someone else's.
+            [r"pullRequests\(states:OPEN", {"out": {"data": {"repository": {"pullRequests": {"nodes": [
+                pr(5), pr(6, author={"login": "bo"})]}}}}}],
+        ])
+        out = self.run_forge("requests", *P, 60, 0)
+        self.assertIsNone(out["error"])
+        self.assertIsNone(out["upstream_error"])
+        self.assertEqual(out["upstream"]["repo"], "up/proj")
+        r, = out["upstream"]["requests"]
+        self.assertEqual((r["iid"], r["source"], r["author"]), (5, "b5", "ann"))
+        self.assertEqual(r["ci"]["status"], "success", "the check rollup comes with the PR")
 
     def test_merged_pull_requests_carry_their_merge_commits_checks(self):
         now = time.time() * 1000

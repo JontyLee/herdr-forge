@@ -60,7 +60,7 @@ ENV = {**os.environ, "PATH": PATH, "NO_COLOR": "1", "GIT_TERMINAL_PROMPT": "0"}
 
 # Bump when any answer's shape changes: cached answers of another shape are misses, so
 # mods of different versions on one machine never read each other's shapes.
-SHAPES = 2
+SHAPES = 3
 DAY = 86400000
 KEEP = 85 * DAY                 # velocity history kept
 BUDGET = float(os.environ.get("HERDR_FORGE_BUDGET") or 18)  # seconds of work per call: Herdr stops a program at 30
@@ -417,6 +417,11 @@ class Cli:
             raise RuntimeError(f"{self.cli} didn't say who is logged in on {self.p.host}")
         return user
 
+    def upstream_requests(self):
+        """{repo, requests}: open requests the logged-in user sent to the project this one
+        forks from (none for a project that isn't a fork). Providers override it."""
+        return {"repo": None, "requests": []}
+
 
 class GitLab(Cli):
     name = "gitlab"
@@ -431,25 +436,46 @@ class GitLab(Cli):
 
     # -- merge requests --
 
+    def _request(self, m):
+        status = m.get("detailed_merge_status")
+        return {
+            "iid": m["iid"], "title": m["title"], "url": m["web_url"],
+            "draft": bool(m.get("draft") or m.get("work_in_progress")),
+            "auto_merge": bool(m.get("merge_when_pipeline_succeeds")),
+            # Right after a push GitLab says "unchecked"/"checking" and has_conflicts
+            # still holds the old answer.
+            "conflicts": status == "conflict" or (bool(m.get("has_conflicts")) and status not in ("unchecked", "checking")),
+            "source": m.get("source_branch"), "target": m.get("target_branch"), "sha": m.get("sha"),
+            # From someone's fork: its branch isn't in our repo, so nothing may check it
+            # out by name.
+            "fork": m.get("source_project_id") != m.get("target_project_id"),
+            "author": (m.get("author") or {}).get("username"), "labels": m.get("labels") or [],
+            "created_ms": ms(m["created_at"]), "updated_ms": ms(m["updated_at"]),
+        }
+
     def requests(self):
-        out = []
-        for m in self.api(f"{self.project}/merge_requests?state=opened&order_by=updated_at&per_page=50"):
-            status = m.get("detailed_merge_status")
-            out.append({
-                "iid": m["iid"], "title": m["title"], "url": m["web_url"],
-                "draft": bool(m.get("draft") or m.get("work_in_progress")),
-                "auto_merge": bool(m.get("merge_when_pipeline_succeeds")),
-                # Right after a push GitLab says "unchecked"/"checking" and has_conflicts
-                # still holds the old answer.
-                "conflicts": status == "conflict" or (bool(m.get("has_conflicts")) and status not in ("unchecked", "checking")),
-                "source": m.get("source_branch"), "target": m.get("target_branch"), "sha": m.get("sha"),
-                # From someone's fork: its branch isn't in our repo, so nothing may check it
-                # out by name.
-                "fork": m.get("source_project_id") != m.get("target_project_id"),
-                "author": (m.get("author") or {}).get("username"), "labels": m.get("labels") or [],
-                "created_ms": ms(m["created_at"]), "updated_ms": ms(m["updated_at"]),
-            })
-        return out
+        return [self._request(m) for m in
+                self.api(f"{self.project}/merge_requests?state=opened&order_by=updated_at&per_page=50")]
+
+    def upstream_requests(self):
+        """Open MRs the logged-in user opened on the project this one forks from. A fork's
+        own merge_requests list only holds MRs into the fork: what we send upstream lives
+        in the parent's list."""
+        parent = (self.api(self.project) or {}).get("forked_from_project")
+        if not parent:
+            return {"repo": None, "requests": []}
+        up = "projects/" + urllib.parse.quote(parent["path_with_namespace"], safe="")
+        me = self.whoami()
+        out = [self._request(m) for m in self.api(
+            f"{up}/merge_requests?state=opened&author_username={urllib.parse.quote(me, safe='')}"
+            "&order_by=updated_at&per_page=50")]
+        # Their pipelines run in the upstream project (an MR pipeline), like ours here.
+        ci = {}
+        for p in self.api(f"{up}/pipelines?per_page=50"):
+            ci.setdefault(p["sha"], {"id": p["id"], "status": p["status"], "url": p["web_url"], "updated_ms": ms(p["updated_at"])})
+        for r in out:
+            r["ci"] = ci.get(r["sha"])
+        return {"repo": parent["path_with_namespace"], "requests": out}
 
     def request_ci(self):
         """{sha: ci}: the newest pipeline per commit."""
@@ -968,26 +994,46 @@ class GitHub(Cli):
       headRefName baseRefName headRefOid isCrossRepository author{login} labels(first:30){nodes{name}}
       createdAt updatedAt commits(last:1){nodes{commit{statusCheckRollup{state}}}}}}}}"""
 
+    def _request(self, m):
+        commit = ((m.get("commits") or {}).get("nodes") or [{}])[-1].get("commit") or {}
+        rollup = commit.get("statusCheckRollup")
+        return {
+            "iid": m["number"], "title": m["title"], "url": m["url"], "draft": bool(m.get("isDraft")),
+            "auto_merge": bool(m.get("autoMergeRequest")),
+            # UNKNOWN while GitHub works it out: not a conflict yet.
+            "conflicts": m.get("mergeable") == "CONFLICTING",
+            "source": m.get("headRefName"), "target": m.get("baseRefName"), "sha": m.get("headRefOid"),
+            "fork": bool(m.get("isCrossRepository")),
+            "author": (m.get("author") or {}).get("login"),
+            "labels": [l["name"] for l in (m.get("labels") or {}).get("nodes") or []],
+            "created_ms": ms(m["createdAt"]), "updated_ms": ms(m["updatedAt"]),
+            # The checks come with the PR, so request_ci has nothing to add.
+            "ci": {"id": None, "status": GH_ROLLUP.get(rollup["state"], "pending"), "url": f"{m['url']}/checks",
+                   "updated_ms": ms(m["updatedAt"])} if rollup else None,
+        }
+
     def requests(self):
-        out = []
-        for m in self.repository(self.PR_Q)["pullRequests"]["nodes"]:
-            commit = ((m.get("commits") or {}).get("nodes") or [{}])[-1].get("commit") or {}
-            rollup = commit.get("statusCheckRollup")
-            out.append({
-                "iid": m["number"], "title": m["title"], "url": m["url"], "draft": bool(m.get("isDraft")),
-                "auto_merge": bool(m.get("autoMergeRequest")),
-                # UNKNOWN while GitHub works it out: not a conflict yet.
-                "conflicts": m.get("mergeable") == "CONFLICTING",
-                "source": m.get("headRefName"), "target": m.get("baseRefName"), "sha": m.get("headRefOid"),
-                "fork": bool(m.get("isCrossRepository")),
-                "author": (m.get("author") or {}).get("login"),
-                "labels": [l["name"] for l in (m.get("labels") or {}).get("nodes") or []],
-                "created_ms": ms(m["createdAt"]), "updated_ms": ms(m["updatedAt"]),
-                # The checks come with the PR, so request_ci has nothing to add.
-                "ci": {"id": None, "status": GH_ROLLUP.get(rollup["state"], "pending"), "url": f"{m['url']}/checks",
-                       "updated_ms": ms(m["updatedAt"])} if rollup else None,
-            })
-        return out
+        return [self._request(m) for m in self.repository(self.PR_Q)["pullRequests"]["nodes"]]
+
+    FORK_Q = """query($o:String!,$n:String!){viewer{login} repository(owner:$o,name:$n){
+      isFork parent{owner{login} name}}}"""
+
+    def upstream_requests(self):
+        """Open PRs the logged-in user opened on the repository this one forks from. A
+        fork's own pullRequests list only holds PRs into the fork: what we send upstream
+        lives in the parent's list, under our global login."""
+        d = self.gql(self.FORK_Q, self.vars)
+        repo = d.get("repository") or {}
+        parent = repo.get("parent") if repo.get("isFork") else None
+        if not parent:
+            return {"repo": None, "requests": []}
+        up = f"{(parent.get('owner') or {}).get('login')}/{parent.get('name')}"
+        me = ((d.get("viewer") or {}).get("login")) or ""
+        if not me:
+            return {"repo": up, "requests": []}
+        nodes = self.gql(self.PR_Q, {"o": parent["owner"]["login"], "n": parent["name"]})["repository"]["pullRequests"]["nodes"]
+        return {"repo": up, "requests": [self._request(m) for m in nodes
+                                         if ((m.get("author") or {}).get("login")) == me]}
 
     def request_ci(self):
         return {}
@@ -1703,7 +1749,13 @@ class Project:
         ci = self.cached("request-ci", max_age, self.forge.request_ci, {}, force)[0]
         for r in reqs:
             r["ci"] = ci.get(r["sha"]) or r.get("ci")  # GitHub's comes with the request
-        return {"requests": reqs, "at": at, "error": err}
+        # What we sent upstream from this fork (its own list has only PRs into it). Cached
+        # apart: its failure (no access to the parent, an older cached list) never spoils
+        # the list above, and vice versa.
+        upstream, _, upstream_error = self.cached("upstream", max_age, self.forge.upstream_requests,
+                                                  {"repo": None, "requests": []}, force)
+        return {"requests": reqs, "at": at, "error": err,
+                "upstream": upstream, "upstream_error": upstream_error}
 
     def order(self, max_age, force, pattern=""):
         """What a merge order needs (docs/contract.md): per open request how far behind and

@@ -129,7 +129,7 @@ const out = await this.forge(["pipelines", provider, host, repo, maxAge, force ?
 
 | Command | Answer |
 |---|---|
-| `requests P <maxAge> <force>` | `{requests: [Request], at, error}` |
+| `requests P <maxAge> <force>` | `{requests: [Request], at, error, upstream, upstream_error}`: the open requests. `upstream`: `{repo, requests: [Request]}` — the open requests the logged-in user sent to the project this one forks from (their CI included; `repo` null when this project isn't a fork), or null. It's cached apart, so its `upstream_error` never spoils the list, and vice versa |
 | `merge P <iid> <sha>` | `{ok, text}` |
 | `order P <maxAge> <force> [pattern]` | `{requests: {iid: Order}, targets: [{ref, folder, files}], at, error}`: for the open requests (the cached list); `targets`: the file names on each target branch in every folder where an open request has a path matching `pattern` |
 | `merged P <maxAge> <force>` | `{merged: [Merged], at, error}`: merged in the last 7 days, newest first |
@@ -235,6 +235,11 @@ Request    {iid, title, url, draft, auto_merge, conflicts, source, target, sha, 
             labels[], created_ms, updated_ms, ci: {id, status, url, updated_ms} | null}
            fork: the source branch is in another project (a fork), so `source` names a
            branch that isn't in this repo
+Upstream   {repo: "owner/name" | null, requests: [Request]}
+           repo: the project this one forks from; null when it isn't a fork. requests: the
+           open ones the logged-in user sent there, in Request shape (their `fork` is true:
+           the branch is in our fork, not upstream). Read-only: the panel lists them and
+           offers no merge/rebase buttons, which the upstream would refuse
 Order      {sha, behind, rebase, files[]}   behind: commits the target gained since the branch
            point (null if unknown); rebase: it can't merge until rebased (GitLab need_rebase,
            or behind on a fast-forward / semi-linear project; GitHub BEHIND); files: paths it
