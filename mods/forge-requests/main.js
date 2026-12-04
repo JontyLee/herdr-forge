@@ -116,8 +116,9 @@ export default class ForgeRequests extends View {
 
   // ---- one upstream request, as a dialog ----
   //
-  // props.upstream = { provider, host, repo, on }: the project our fork came from, where
-  // our PRs live; props.iid: its number. Everything offered here (comment, close/reopen,
+  // props.upstream = { provider, host, repo, remote, on }: `repo` is our fork (the
+  // upstream-* commands resolve its parent), `remote` the parent's name for the header;
+  // props.iid: the request's number there. Everything offered here (comment, close/reopen,
   // ready/draft) is allowed to the request's author on a public upstream; merge isn't.
 
   initUpstream(up, iid, cx) {
@@ -172,7 +173,7 @@ export default class ForgeRequests extends View {
     const t = theme();
     const p = this.show?.pr;
     const terms = projectOf({ provider: this.up.provider, host: this.up.host }).terms;
-    const repo = this.show?.repo ?? this.up.repo;
+    const repo = this.show?.repo ?? this.up.remote ?? this.up.repo;
     const open = p?.state === "open" || p?.state === "opened";
     const state = open ? "Open" : p?.state === "merged" ? "Merged" : "Closed";
     const canWrite = Boolean(p) && !this.busy;
@@ -278,8 +279,11 @@ export default class ForgeRequests extends View {
     if (!project) return;
     try {
       openOverlay({ mod: MOD, kind: "dialog", width: 680, height: 640,
-        props: { upstream: { provider: project.provider, host: project.host, repo: this.upstream.repo, on: project.on ?? null },
-          iid: r.iid } });
+        // repo: our fork — the upstream-* commands resolve the parent from it (the fork is
+        // the one that knows it's a fork). remote: the parent's name, for the header until
+        // the answer says it.
+        props: { upstream: { provider: project.provider, host: project.host, repo: project.repo,
+            remote: this.upstream.repo, on: project.on ?? null }, iid: r.iid } });
     } catch { /* no overlay support: the row's link still works */ }
   }
 
